@@ -865,6 +865,111 @@ for (const [label, options, imports] of [
   });
 }
 
+test('Compose 项目切换需要显式确认并说明数据卷影响', async ({ page }, testInfo) => {
+  const problems = [];
+  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
+  await useDesktopBackend(page, {
+    hosts: [localHost],
+    projects: [localProject],
+    activeProjectId: localProject.id,
+    localEnv,
+    dialogPath: demoPreparedBundle.dir,
+    preparedBundle: demoPreparedBundle,
+    bundlePlan: demoBundlePlan,
+    deploymentReview: {
+      ...demoDeploymentReview,
+      issues: [],
+      warnings: [],
+      ready: true,
+      projectName: 'tt-net-manager',
+      currentProjectName: 'tt-net-manager-lowmem',
+      projectChanged: true,
+      missingImages: [],
+      unreadyImages: [],
+      images: demoDeploymentReview.images.map((image) => ({
+        ...image,
+        status: 'ready',
+        platform: 'linux/amd64'
+      }))
+    }
+  });
+  await openReviewStep(page);
+  const review = page
+    .locator('.step-card')
+    .filter({ has: page.getByRole('heading', { name: '核对目标环境' }) });
+  await expect(review.locator('.el-alert--warning')).toContainText(
+    '本次部署会切换 Compose 项目：tt-net-manager-lowmem -> tt-net-manager'
+  );
+  await expect(review.locator('.el-alert--warning')).toContainText('旧项目数据卷会保留');
+  await review.getByRole('button', { name: '下一步：部署版本' }).click();
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (command === 'deploy_local_version') {
+        if (args.dryRun) {
+          return {
+            success: true,
+            recovered: false,
+            recoveryFailed: false,
+            stage: 'preparing',
+            version: 'v1.4.0',
+            previousVersion: 'v1.3.0',
+            projectChanged: true,
+            projectName: 'tt-net-manager',
+            previousProjectName: 'tt-net-manager-lowmem',
+            preservedVolumes: ['tt-net-manager-lowmem_mysql-data'],
+            transactionId: '',
+            snapshotDir: '',
+            error: null,
+            output: '预检通过：检测到 Compose 项目切换',
+            durationSecs: 1,
+            status: null
+          };
+        }
+        window.__switchDeployArgs = args;
+        return {
+          success: true,
+          recovered: false,
+          recoveryFailed: false,
+          previousVersion: 'v1.3.0',
+          transactionId: 'txn-switch',
+          snapshotDir: '/srv/deploy-demo/.deploy-desktop/transactions/txn-switch/snapshot',
+          error: null,
+          output: '部署完成',
+          status: { id: 'txn-switch', state: 'committed', hadDeployment: true, deploymentStarted: true }
+        };
+      }
+      if (command === 'inspect_deployment_review') {
+        return {
+          ready: true,
+          targetChecked: true,
+          artifacts: [],
+          services: [{ name: 'web', containerState: 'running', containerHealth: 'healthy' }],
+          images: [],
+          checkedAt: new Date().toISOString()
+        };
+      }
+      return invoke(command, args);
+    };
+  });
+  const step = page
+    .locator('.step-card')
+    .filter({ has: page.getByRole('heading', { name: '部署完整版本' }) });
+  await step.getByRole('button', { name: '开始完整版本部署' }).click();
+  const dialog = page.getByRole('dialog', { name: '确认切换版本并部署' });
+  await expect(dialog).toContainText('tt-net-manager-lowmem');
+  await expect(dialog).toContainText('旧项目数据卷会保留');
+  await page.screenshot({
+    path: testInfo.outputPath('project-switch-confirm.png'),
+    fullPage: true,
+    animations: 'disabled'
+  });
+  await dialog.getByRole('button', { name: '确认切换并部署' }).click();
+  await expect(step.locator('.execution-result')).toContainText('完整版本部署完成');
+  expect(await page.evaluate(() => window.__switchDeployArgs?.allowProjectSwitch)).toBe(true);
+  expect(problems).toEqual([]);
+});
+
 test('离线镜像包只传输缺失项对应文件，并在窄窗口中正常操作', async ({ page }) => {
   await page.setViewportSize({ width: 800, height: 1000 });
   await setupImageTransfer(page, { offline: true });

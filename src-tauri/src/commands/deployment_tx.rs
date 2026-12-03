@@ -46,6 +46,8 @@ pub struct DeploymentTransaction {
     pub had_deployment: bool,
     pub project_name: String,
     #[serde(default)]
+    pub previous_project_name: String,
+    #[serde(default)]
     pub previous_compose: String,
     #[serde(default)]
     pub new_compose: String,
@@ -159,6 +161,7 @@ impl DeploymentTransaction {
             snapshot_dir: snapshot_dir.to_string_lossy().to_string(),
             had_deployment,
             project_name: project_name.to_string(),
+            previous_project_name: String::new(),
             previous_compose: previous_compose.to_string(),
             new_compose: new_compose.to_string(),
             files: Vec::new(),

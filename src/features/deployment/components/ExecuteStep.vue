@@ -30,6 +30,17 @@
       :closable="false"
       show-icon
     />
+    <el-alert
+      v-if="projectChange"
+      :title="`将切换 Compose 项目：${projectChange.previousName} -> ${projectChange.name}`"
+      type="warning"
+      :closable="false"
+      show-icon
+    >
+      <p>
+        新版本使用自己的数据卷；新项目数据卷不存在时会从空白数据库开始。旧项目数据卷会保留，但不会自动迁移。需要旧数据时请先备份或迁移。
+      </p>
+    </el-alert>
 
     <div class="deployment-summary">
       <div class="summary-item">
@@ -210,6 +221,7 @@ const props = defineProps({
   preflighting: { type: Boolean, default: false },
   preflightPassed: { type: Boolean, default: false },
   preflightMessage: { type: String, default: '' },
+  projectChange: { type: Object, default: null },
   executing: { type: Boolean, default: false },
   recoveringTransaction: { type: Boolean, default: false },
   phase: { type: String, default: '' },

@@ -79,6 +79,9 @@ pub struct DeploymentReview {
     pub desired_compose: String,
     pub install_dir: String,
     pub has_deployment: bool,
+    pub project_name: String,
+    pub current_project_name: String,
+    pub project_changed: bool,
     pub target_checked: bool,
     pub image_check: String,
     pub docker_running: bool,
@@ -726,8 +729,26 @@ fn local_compose_snapshot(install: &Path) -> Result<TargetSnapshot, String> {
         checked: true,
         ..TargetSnapshot::default()
     };
-    for name in crate::core::compose::SEARCH_CANDIDATES {
-        let path = install.join(name);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(record) = super::bundle::read_deployed_record(install) {
+        let stored = record.effective_compose.trim();
+        if !stored.is_empty() && !path_guard::has_parent_dir(Path::new(stored)) {
+            let path = if path_guard::is_absolute(stored) {
+                PathBuf::from(stored)
+            } else {
+                install.join(stored)
+            };
+            if path_guard::path_is_within(install, &path) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates.extend(
+        crate::core::compose::SEARCH_CANDIDATES
+            .iter()
+            .map(|name| install.join(name)),
+    );
+    for path in candidates {
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_file() => {
                 target.compose = read_compose(&path)?;
@@ -1349,6 +1370,22 @@ fn compare_with_artifacts(
     };
     let mut issues = Vec::new();
     let mut warnings = Vec::new();
+    let project_name = desired_doc
+        .get("name")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let current_project_name = current_doc
+        .get("name")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let project_changed = has_deployment
+        && !project_name.is_empty()
+        && !current_project_name.is_empty()
+        && project_name != current_project_name;
     if !target.docker_running {
         issues.push("目标主机的 Docker 不可用，请先完成环境检测并启动 Docker".to_string());
     }
@@ -1636,6 +1673,9 @@ fn compare_with_artifacts(
         desired_compose: desired.to_string(),
         install_dir: install.to_string(),
         has_deployment,
+        project_name,
+        current_project_name,
+        project_changed,
         target_checked: target.checked,
         image_check: "unavailable".to_string(),
         docker_running: target.docker_running,
@@ -2345,6 +2385,28 @@ mod tests {
         assert!(review.can_incremental_update);
         assert!(!review.can_first_deploy);
         assert!(review.issues.is_empty());
+    }
+
+    #[test]
+    fn compose_project_change_is_reported_without_blocking() {
+        let desired = "name: tt-net-manager\nservices:\n  web:\n    image: nginx:1.27\n";
+        let current =
+            "name: tt-net-manager-lowmem\nservices:\n  web:\n    image: nginx:1.27\n";
+        let services = parse_services(desired).unwrap();
+        let target = snapshot(current, &[(0, "ready")]);
+        let review = compare(
+            "deploy/docker-compose.yml",
+            "/srv/demo",
+            desired,
+            &services,
+            &unique_images(&services),
+            target,
+        )
+        .unwrap();
+        assert!(review.project_changed);
+        assert_eq!(review.project_name, "tt-net-manager");
+        assert_eq!(review.current_project_name, "tt-net-manager-lowmem");
+        assert!(review.ready);
     }
 
     #[test]

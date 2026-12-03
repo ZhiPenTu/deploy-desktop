@@ -144,6 +144,7 @@
         :preflighting="preflighting"
         :preflight-passed="preflightPassed"
         :preflight-message="preflightMessage"
+        :project-change="projectChange"
         :executing="executing"
         :recovering-transaction="recoveringTransaction"
         :phase="phase"
@@ -246,6 +247,7 @@ const {
   preflighting,
   preflightPassed,
   preflightMessage,
+  projectChange,
   phase,
   operationError,
   diagnostics,

@@ -277,6 +277,10 @@ pub(crate) fn recover_remote_transaction(
         stage: "recovering".to_string(),
         version: transaction.version.clone(),
         previous_version: transaction.previous_version.clone(),
+        project_changed: !transaction.previous_project_name.trim().is_empty(),
+        project_name: transaction.project_name.clone(),
+        previous_project_name: transaction.previous_project_name.clone(),
+        preserved_volumes: Vec::new(),
         transaction_id: transaction.id.clone(),
         snapshot_dir: transaction.snapshot_dir.clone(),
         error: if recovered || first_deploy_cleaned {
@@ -327,6 +331,8 @@ pub(crate) fn deploy_remote_full(
     bundle_dir: String,
     install_dir: String,
     dry_run: bool,
+    allow_project_switch: bool,
+    expected_previous_project: Option<&str>,
 ) -> Result<VersionDeployResult, String> {
     let started = Instant::now();
     progress(window, "预检完整版本", 3, "running", "核对交付包与目标机");
@@ -361,7 +367,17 @@ pub(crate) fn deploy_remote_full(
             transaction.id, transaction.phase
         ));
     }
-    let plan = remote_preflight(&host, port, &user, key.as_deref(), &bundle, &install)?;
+    let plan = remote_preflight(
+        &host,
+        port,
+        &user,
+        key.as_deref(),
+        &bundle,
+        &install,
+        allow_project_switch,
+        dry_run,
+        expected_previous_project,
+    )?;
     if dry_run {
         progress(
             window,
@@ -370,6 +386,33 @@ pub(crate) fn deploy_remote_full(
             "success",
             "未上传部署文件，也未停止目标服务",
         );
+        let mut output = format!(
+            "预检通过：目标 {}；版本 {}；{} 个服务；数据卷：{}；预计备份空间约 {:.1} GB。未上传部署文件，也未停止服务。",
+            install,
+            bundle.version(),
+            plan.services.len(),
+            plan.volumes
+                .iter()
+                .map(|volume| volume.logical.clone())
+                .collect::<Vec<_>>()
+                .join("、"),
+            plan.required_backup_bytes as f64 / 1024.0 / 1024.0 / 1024.0
+        );
+        for warning in &plan.warnings {
+            output.push_str(&format!("\n提示：{warning}。"));
+        }
+        if plan.project_changed {
+            output.push_str(&format!(
+                "\n项目切换：{} -> {}；旧项目数据卷保留：{}。",
+                plan.previous_project_name,
+                plan.project_name,
+                if plan.preserved_volumes.is_empty() {
+                    "无".to_string()
+                } else {
+                    plan.preserved_volumes.join("、")
+                }
+            ));
+        }
         return Ok(VersionDeployResult {
             success: true,
             recovered: false,
@@ -377,21 +420,14 @@ pub(crate) fn deploy_remote_full(
             stage: "preparing".to_string(),
             version: bundle.version().to_string(),
             previous_version: plan.previous_version.clone(),
+            project_changed: plan.project_changed,
+            project_name: plan.project_name.clone(),
+            previous_project_name: plan.previous_project_name.clone(),
+            preserved_volumes: plan.preserved_volumes.clone(),
             transaction_id: String::new(),
             snapshot_dir: String::new(),
             error: None,
-            output: format!(
-                "预检通过：目标 {}；版本 {}；{} 个服务；数据卷：{}；预计备份空间约 {:.1} GB。未上传部署文件，也未停止服务。",
-                install,
-                bundle.version(),
-                plan.services.len(),
-                plan.volumes
-                    .iter()
-                    .map(|volume| volume.logical.clone())
-                    .collect::<Vec<_>>()
-                    .join("、"),
-                plan.required_backup_bytes as f64 / 1024.0 / 1024.0 / 1024.0
-            ),
+            output,
             duration_secs: started.elapsed().as_secs(),
             status: None,
         });
@@ -519,6 +555,19 @@ pub(crate) fn deploy_remote_full(
         &remote_project_lock_path(&plan.project_name),
         false,
     )?;
+    if !plan.previous_project_name.trim().is_empty()
+        && plan.previous_project_name.trim() != plan.project_name.trim()
+    {
+        write_remote_text(
+            &host,
+            port,
+            &user,
+            key.as_deref(),
+            &format!("{txn}/previous-project-lock"),
+            &remote_project_lock_path(&plan.previous_project_name),
+            false,
+        )?;
+    }
     write_remote_text(
         &host,
         port,
@@ -595,6 +644,7 @@ pub(crate) fn deploy_remote_full(
         snapshot_dir: format!("{txn}/snapshot"),
         had_deployment: plan.had_deployment,
         project_name: plan.project_name.clone(),
+        previous_project_name: plan.previous_project_name.clone(),
         previous_compose: plan.old_compose.clone(),
         new_compose: plan.new_compose.clone(),
         files: Vec::new(),
@@ -823,6 +873,10 @@ pub(crate) fn deploy_remote_full(
         stage,
         version: bundle.version().to_string(),
         previous_version: plan.previous_version,
+        project_changed: plan.project_changed,
+        project_name: plan.project_name.clone(),
+        previous_project_name: plan.previous_project_name.clone(),
+        preserved_volumes: plan.preserved_volumes.clone(),
         transaction_id: transaction.id.clone(),
         snapshot_dir: transaction.snapshot_dir.clone(),
         error: transaction.error.clone(),
@@ -838,6 +892,10 @@ struct RemotePlan {
     old_compose: String,
     new_compose: String,
     project_name: String,
+    project_changed: bool,
+    previous_project_name: String,
+    preserved_volumes: Vec<String>,
+    warnings: Vec<String>,
     services: Vec<String>,
     old_services: Vec<String>,
     frontend_service: String,
@@ -872,6 +930,9 @@ fn remote_preflight(
     key: Option<&str>,
     bundle: &Bundle,
     install: &str,
+    allow_project_switch: bool,
+    dry_run: bool,
+    expected_previous_project: Option<&str>,
 ) -> Result<RemotePlan, String> {
     let deploy_dir = remote_join(install, &bundle.deploy_source_rel());
     let record = remote_read_record(host, port, user, key, install)?;
@@ -1038,15 +1099,70 @@ fi
     if !has_deployment {
         crate::commands::version_deploy::validate_new_deployment_isolation(&incoming, false)?;
     }
+    let mut project_changed = false;
+    let mut previous_project_name = String::new();
+    let mut preserved_volumes: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     if let Some(current) = &current {
         let current_name = current
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if allow_project_switch {
+            if let Some(expected) = expected_previous_project
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if expected != current_name {
+                    return Err(format!(
+                        "确认切换时的旧 Compose 项目是 {expected}，但当前部署记录已是 {current_name}；目标状态在确认后发生变化，请重新核对后再部署"
+                    ));
+                }
+            }
+        }
         if current_name != project_name {
-            return Err(format!(
-                "新旧版本 Compose 项目名称不同（{current_name} -> {project_name}），已阻止部署"
-            ));
+            let old_scope = run_ssh_script(
+                host,
+                port,
+                user,
+                key,
+                &format!(
+                    "docker ps -a --filter {} --format '{{{{.Label \"com.docker.compose.project.working_dir\"}}}}|{{{{.Label \"com.docker.compose.project.config_files\"}}}}'",
+                    shell_quote(&format!("label=com.docker.compose.project={current_name}"))
+                ),
+            )?;
+            if !old_scope.status.success() {
+                return Err("无法检查上一版本 Compose 项目容器边界".to_string());
+            }
+            crate::commands::version_deploy::validate_project_container_scope(
+                current_name,
+                Path::new(install),
+                Path::new(&deploy_dir),
+                &String::from_utf8_lossy(&old_scope.stdout),
+            )?;
+            if project_containers {
+                return Err(format!(
+                    "Compose 项目 {project_name} 在本部署目录已有容器，但当前部署记录属于 {current_name}；请先清理残留容器后再切换"
+                ));
+            }
+            if !allow_project_switch && !dry_run {
+                return Err(format!(
+                    "新旧版本 Compose 项目名称不同（{current_name} -> {project_name}）。切换后会使用另一组数据卷，旧项目数据不会自动迁移；请在核对页确认切换后再部署"
+                ));
+            }
+            project_changed = true;
+            previous_project_name = current_name.to_string();
+            preserved_volumes =
+                crate::commands::version_deploy::declared_volume_names(current, current_name);
+            warnings.push(if allow_project_switch {
+                format!(
+                    "已确认切换 Compose 项目：{current_name} -> {project_name}；旧项目数据卷保留，不会迁移到新项目，新版本使用自己的数据卷启动"
+                )
+            } else {
+                format!(
+                    "检测到 Compose 项目切换：{current_name} -> {project_name}；执行部署前需要确认，旧项目数据卷会保留但不会迁移到新项目"
+                )
+            });
         }
     }
     let services = active_services(&incoming);
@@ -1083,8 +1199,15 @@ fi
     let image_refs = unique_image_refs(&incoming);
     let old_image_refs = current.as_ref().map(unique_image_refs).unwrap_or_default();
     let recorded_old_images = recorded_old_image_map(record.as_ref())?;
-    let mut volume_plans =
-        remote_volume_plans(bundle, &incoming, current.as_ref(), has_deployment)?;
+    let mut volume_plans = remote_volume_plans(
+        bundle,
+        &incoming,
+        current.as_ref(),
+        has_deployment,
+        project_changed,
+        &preserved_volumes,
+        &mut warnings,
+    )?;
     let mut resources = remote_preflight_resources(
         host,
         port,
@@ -1098,6 +1221,16 @@ fi
         &project_name,
     )?;
     volume_plans = std::mem::take(&mut resources.volumes);
+    if project_changed {
+        for volume in &volume_plans {
+            if volume.exists {
+                warnings.push(format!(
+                    "数据卷 {} 已存在，切换后会继续使用其中的现有数据",
+                    volume.actual
+                ));
+            }
+        }
+    }
     resources.old_images = pin_recorded_old_images(
         host,
         port,
@@ -1176,6 +1309,27 @@ fi
     managed_paths.insert(new_compose_managed.clone());
     new_managed_paths.insert(new_compose_managed);
     retired_paths.retain(|path| !new_managed_paths.contains(path));
+    if project_changed && !old_compose.is_empty() && old_compose != new_compose {
+        let stored = remote_join(&bundle.deploy_source_rel(), &old_compose);
+        retired_paths.remove(&stored);
+        warnings.push(format!(
+            "已保留上一版本 Compose 清单 {stored}；需要恢复旧版本时可使用该文件启动旧项目（旧数据卷：{}）",
+            if preserved_volumes.is_empty() {
+                "无".to_string()
+            } else {
+                preserved_volumes.join("、")
+            }
+        ));
+    } else if project_changed && old_compose == new_compose && !old_compose.is_empty() {
+        warnings.push(format!(
+            "旧版本 Compose 清单与新清单路径相同（{old_compose}），部署会覆盖该文件；如需保留旧项目的启动配置，请先复制该文件（旧数据卷：{}）",
+            if preserved_volumes.is_empty() {
+                "无".to_string()
+            } else {
+                preserved_volumes.join("、")
+            }
+        ));
+    }
     let mut retired_paths: Vec<String> = retired_paths.into_iter().collect();
     retired_paths.sort();
     retired_paths = minimal_retired_paths(retired_paths);
@@ -1275,6 +1429,10 @@ fi
         old_compose,
         new_compose,
         project_name,
+        project_changed,
+        previous_project_name,
+        preserved_volumes,
+        warnings,
         services,
         old_services,
         frontend_service: bundle
@@ -1918,6 +2076,9 @@ fn remote_volume_plans(
     incoming: &Value,
     current: Option<&Value>,
     had_deployment: bool,
+    project_changed: bool,
+    preserved_volumes: &[String],
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<RemoteVolumePlan>, String> {
     let data = bundle
         .descriptor
@@ -1936,7 +2097,13 @@ fn remote_volume_plans(
             ));
         }
         if let Some(current) = current {
-            if volume_name(current, &volume.name, backup)? != actual {
+            if project_changed {
+                if preserved_volumes.iter().any(|name| name == &actual) {
+                    warnings.push(format!(
+                        "数据卷 {actual} 与上一项目的实际卷同名，切换后会继续使用该卷中的现有数据"
+                    ));
+                }
+            } else if volume_name(current, &volume.name, backup)? != actual {
                 return Err(format!("新旧版本数据卷 {} 的实际名称不一致", volume.name));
             }
         }

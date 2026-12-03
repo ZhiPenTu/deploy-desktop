@@ -24,6 +24,14 @@ export function registerUpdatesTools(register) {
       bundleDir: z.string().min(1).describe('交付包目录，需包含 bundle.json'),
       installDir: z.string().optional(),
       dryRun: z.boolean().optional().default(false),
+      allowProjectSwitch: z
+        .boolean()
+        .optional()
+        .describe('目标目录已部署另一个 Compose 项目时，确认切换到本交付包的项目；旧数据卷保留但不迁移'),
+      expectedPreviousProject: z
+        .string()
+        .optional()
+        .describe('确认切换时的旧 Compose 项目名；与目标当前记录不一致时阻止部署'),
       confirm: z.boolean().optional()
     },
     annotations: destructive
@@ -38,6 +46,8 @@ export function registerUpdatesTools(register) {
       bundleDir: args.bundleDir,
       installDir: args.installDir,
       dryRun: args.dryRun,
+      allowProjectSwitch: Boolean(args.allowProjectSwitch),
+      expectedPreviousProject: args.expectedPreviousProject || '',
       onProgress: (percent, message) => progress(percent, 100, message)
     });
   });
@@ -104,6 +114,14 @@ export function registerUpdatesTools(register) {
       components: z.array(z.string()).optional().describe('兼容参数；传入时必须是交付包全部组件'),
       backup: z.boolean().optional().describe('兼容参数；完整版本部署始终冷备数据库数据，backup=false 会被拒绝'),
       dryRun: z.boolean().optional().default(false),
+      allowProjectSwitch: z
+        .boolean()
+        .optional()
+        .describe('目标目录已部署另一个 Compose 项目时，确认切换到本交付包的项目；旧数据卷保留但不迁移'),
+      expectedPreviousProject: z
+        .string()
+        .optional()
+        .describe('确认切换时的旧 Compose 项目名；与目标当前记录不一致时阻止部署'),
       confirm: z.boolean().optional()
     },
     annotations: destructive
@@ -125,6 +143,8 @@ export function registerUpdatesTools(register) {
       bundleDir: args.bundleDir,
       installDir: args.installDir,
       dryRun: args.dryRun,
+      allowProjectSwitch: Boolean(args.allowProjectSwitch),
+      expectedPreviousProject: args.expectedPreviousProject || '',
       onProgress: (percent, message) => progress(percent, 100, message)
     });
   });

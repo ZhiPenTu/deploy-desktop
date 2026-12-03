@@ -430,6 +430,15 @@ function volumeMountedBy(config, serviceKey, logical) {
     volume?.type === 'volume' && volume?.source === logical);
 }
 
+function declaredVolumeNames(config, projectName) {
+  const volumes = config?.volumes;
+  if (!volumes || typeof volumes !== 'object') return [];
+  return Object.entries(volumes).map(([logical, volume]) => {
+    if (volume?.name) return String(volume.name);
+    return volume?.external ? logical : `${projectName}_${logical}`;
+  });
+}
+
 function mountPathContains(root, target) {
   const normalize = (value) => {
     let text = String(value || '').replaceAll('\\', '/').replace(/^\/\/\?\//, '');
@@ -517,7 +526,7 @@ function validateDeploymentMounts(bundle, installDir, managed, config) {
   });
 }
 
-function managedPathsFor(bundle, installDir, deployDir, record, oldCompose, newCompose) {
+function managedPathsFor(bundle, installDir, deployDir, record, oldCompose, newCompose, projectChanged = false) {
   const newManaged = new Set();
   const result = new Set();
   const selected = bundle.selectComponents(bundle.descriptor.components.map((component) => component.key));
@@ -548,7 +557,7 @@ function managedPathsFor(bundle, installDir, deployDir, record, oldCompose, newC
   }
   if (oldCompose) {
     result.add(oldCompose);
-    if (!newManaged.has(oldCompose)) retired.add(oldCompose);
+    if (!newManaged.has(oldCompose) && !projectChanged) retired.add(oldCompose);
   }
   for (const relative of [...result, ...retired]) validateManagedRelative(relative);
   return { managed: [...result], retired: minimalRetired([...retired]) };
@@ -713,7 +722,15 @@ printf 'VOLUME|${index}|%s|%s\\n' "$exists" "$bytes"`);
   return lines.join('\n');
 }
 
-async function preflightRemote({ hostConfig, bundle, profile, installDir }) {
+async function preflightRemote({
+  hostConfig,
+  bundle,
+  profile,
+  installDir,
+  allowProjectSwitch = false,
+  expectedPreviousProject = '',
+  dryRun = false
+}) {
   const deployDir = remoteJoin(installDir, bundle.deploySourceRel());
   const record = await remoteReadRecord(hostConfig, installDir);
   if (record && record.product !== bundle.product()) {
@@ -753,10 +770,44 @@ async function preflightRemote({ hostConfig, bundle, profile, installDir }) {
       );
     }
     if (!hasDeployment) validateNewDeploymentIsolation(incoming, false);
+    let projectChanged = false;
+    let previousProjectName = '';
+    let preservedVolumes = [];
+    const warnings = [];
     if (current && String(current.name || '') !== projectName) {
-      throw new DeployError(`新旧版本 Compose 项目名称不同（${current.name} -> ${projectName}），已阻止部署`, {
-        code: 'COMPOSE_PROJECT_CHANGED'
-      });
+      const previousName = String(current.name || '');
+      if (allowProjectSwitch && expectedPreviousProject && expectedPreviousProject !== previousName) {
+        throw new DeployError(
+          `确认切换时的旧 Compose 项目是 ${expectedPreviousProject}，但当前部署记录已是 ${previousName}；目标状态在确认后发生变化，请重新核对后再部署`,
+          { code: 'COMPOSE_PROJECT_CHANGED_AFTER_CONFIRM' }
+        );
+      }
+      validateProjectContainerScope(
+        previousName,
+        installDir,
+        deployDir,
+        (await runRemote(hostConfig,
+          `docker ps -a --filter ${shellQuote(`label=com.docker.compose.project=${previousName}`)} --format '{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.project.config_files"}}'`,
+          { timeoutMs: 60000 })).stdout
+      );
+      if (projectContainers) {
+        throw new DeployError(
+          `Compose 项目 ${projectName} 在本部署目录已有容器，但当前部署记录属于 ${previousName}；请先清理残留容器后再切换`,
+          { code: 'COMPOSE_PROJECT_CONFLICT' }
+        );
+      }
+      if (!allowProjectSwitch && !dryRun) {
+        throw new DeployError(
+          `新旧版本 Compose 项目名称不同（${previousName} -> ${projectName}）。切换后会使用另一组数据卷，旧项目数据不会自动迁移；请先确认切换后再部署`,
+          { code: 'COMPOSE_PROJECT_CHANGED' }
+        );
+      }
+      projectChanged = true;
+      previousProjectName = previousName;
+      preservedVolumes = declaredVolumeNames(current, previousName);
+      warnings.push(allowProjectSwitch
+        ? `已确认切换 Compose 项目：${previousName} -> ${projectName}；旧项目数据卷保留，不会迁移到新项目，新版本使用自己的数据卷启动`
+        : `检测到 Compose 项目切换：${previousName} -> ${projectName}；执行部署前需要确认，旧项目数据卷会保留但不会迁移到新项目`);
     }
     const services = activeServices(incoming);
     if (services.some((key) => !bundle.descriptor.runtime.services.some((service) => service.serviceKey === key))) {
@@ -789,8 +840,14 @@ async function preflightRemote({ hostConfig, bundle, profile, installDir }) {
         throw new DeployError(`数据卷 ${volume.name} 未挂载到声明的服务 ${volume.service}`, { code: 'DATA_VOLUME_NOT_MOUNTED' });
       }
       const actual = volumeName(incoming, volume.name, backup);
-      if (current && volumeName(current, volume.name, backup) !== actual) {
-        throw new DeployError(`新旧版本数据卷 ${volume.name} 的实际名称不一致`, { code: 'DATA_VOLUME_CHANGED' });
+      if (current) {
+        if (projectChanged) {
+          if (preservedVolumes.includes(actual)) {
+            warnings.push(`数据卷 ${actual} 与上一项目的实际卷同名，切换后会继续使用该卷中的现有数据`);
+          }
+        } else if (volumeName(current, volume.name, backup) !== actual) {
+          throw new DeployError(`新旧版本数据卷 ${volume.name} 的实际名称不一致`, { code: 'DATA_VOLUME_CHANGED' });
+        }
       }
       let image = '';
       if (backup) {
@@ -860,6 +917,13 @@ printf 'FREE_KB=%s\\n' "$(df -Pk "$SPACE_PATH" | awk 'NR==2{print $4}')"
       if (!volume) continue;
       volume.exists = exists === 'yes';
       volume.bytes = Number(bytes) || 0;
+    }
+    if (projectChanged) {
+      for (const volume of volumePlans) {
+        if (volume.exists) {
+          warnings.push(`数据卷 ${volume.actual} 已存在，切换后会继续使用其中的现有数据`);
+        }
+      }
     }
     const oldImageChecks = [];
     for (const line of spaceResult.stdout.split('\n')) {
@@ -934,8 +998,17 @@ printf 'RECORDED_OLD|${index}|%s\\n' "$value"`
       deployDir,
       record,
       oldComposeManaged,
-      newComposeManaged
+      newComposeManaged,
+      projectChanged
     );
+    if (projectChanged && oldComposeManaged) {
+      const volumes = preservedVolumes.join('、') || '无';
+      warnings.push(
+        oldComposeManaged === newComposeManaged
+          ? `旧版本 Compose 清单与新清单路径相同（${oldComposeManaged}），部署会覆盖该文件；如需保留旧项目的启动配置，请先复制该文件（旧数据卷：${volumes}）`
+          : `已保留上一版本 Compose 清单 ${oldComposeManaged}；需要恢复旧版本时可使用该文件启动旧项目（旧数据卷：${volumes}）`
+      );
+    }
     validateDeploymentMounts(bundle, installDir, managed.managed, incoming);
     if (current) validateDeploymentMounts(bundle, installDir, managed.managed, current);
     assertPreservedPathsUntouched(managed.managed, bundle);
@@ -959,6 +1032,10 @@ deployment_managed_bytes ${[installDir, ...managed.managed].map(shellQuote).join
       oldCompose,
       newCompose,
       projectName,
+      projectChanged,
+      previousProjectName,
+      preservedVolumes,
+      warnings,
       services,
       oldServices: current ? activeServices(current) : [],
       volumes: volumePlans,
@@ -1039,6 +1116,7 @@ function transactionJournal({ id, bundle, installDir, deployDir, plan }) {
     hadDeployment: plan.hadDeployment,
     deploymentStarted: false,
     projectName: plan.projectName,
+    previousProjectName: plan.previousProjectName,
     previousCompose: plan.oldCompose,
     newCompose: plan.newCompose,
     files: [],
@@ -1161,7 +1239,18 @@ async function readWorkerTail(hostConfig, txn) {
   return redactDiagnostics(result.stdout);
 }
 
-function resultFromTransaction(transaction, { success, recovered, recoveryFailed, error, output, durationSecs }) {
+function resultFromTransaction(transaction, {
+  success,
+  recovered,
+  recoveryFailed,
+  error,
+  output,
+  durationSecs,
+  projectChanged = false,
+  projectName = '',
+  previousProjectName = '',
+  preservedVolumes = []
+}) {
   return {
     success,
     recovered,
@@ -1169,6 +1258,10 @@ function resultFromTransaction(transaction, { success, recovered, recoveryFailed
     stage: transaction.phase,
     version: transaction.version,
     previousVersion: transaction.previousVersion,
+    projectChanged,
+    projectName,
+    previousProjectName,
+    preservedVolumes,
     transactionId: transaction.id,
     snapshotDir: transaction.snapshotDir,
     error: error || null,
@@ -1192,7 +1285,17 @@ export async function deployVersionRemote(profile, hostConfig, options = {}) {
   const existing = await inspectRemoteTransaction(hostConfig, installDir);
   assertNoBlockingTransaction(existing);
   progress(8, '预检目标机');
-  const plan = await preflightRemote({ hostConfig, bundle, profile, installDir });
+  const allowProjectSwitch = Boolean(options.allowProjectSwitch);
+  const dryRun = Boolean(options.dryRun);
+  const plan = await preflightRemote({
+    hostConfig,
+    bundle,
+    profile,
+    installDir,
+    allowProjectSwitch,
+    expectedPreviousProject: String(options.expectedPreviousProject || ''),
+    dryRun
+  });
   const frontend = bundle.descriptor.runtime.services
     .find((service) => service.key.toLowerCase() === 'frontend');
   plan.frontendService = frontend?.serviceKey || '';
@@ -1201,9 +1304,12 @@ export async function deployVersionRemote(profile, hostConfig, options = {}) {
   if (plan.current?.services?.[plan.frontendService] && !plan.oldFrontendPort) {
     throw new DeployError('无法确定上一版本网页的 HTTP 端口，请确认旧版本的网页端口声明后再部署', { code: 'FRONTEND_PORT_AMBIGUOUS' });
   }
-  const dryRun = Boolean(options.dryRun);
   if (dryRun) {
     progress(100, '预检通过');
+    const switchOutput = plan.projectChanged
+      ? `\n项目切换：${plan.previousProjectName} -> ${plan.projectName}；旧项目数据卷保留：${plan.preservedVolumes.join('、') || '无'}。`
+      : '';
+    const warningOutput = plan.warnings.map((warning) => `\n提示：${warning}。`).join('');
     return {
       success: true,
       recovered: false,
@@ -1211,10 +1317,14 @@ export async function deployVersionRemote(profile, hostConfig, options = {}) {
       stage: 'preparing',
       version: bundle.version(),
       previousVersion: plan.previousVersion,
+      projectChanged: plan.projectChanged,
+      projectName: plan.projectName,
+      previousProjectName: plan.previousProjectName,
+      preservedVolumes: plan.preservedVolumes,
       transactionId: '',
       snapshotDir: '',
       error: null,
-      output: `预检通过：目标 ${installDir}；版本 ${bundle.version()}；${plan.services.length} 个服务；数据卷：${plan.volumes.map((volume) => volume.logical).join('、') || '无'}；预计备份空间约 ${(plan.requiredBackupBytes / 1024 / 1024 / 1024).toFixed(1)} GB。未上传部署文件，也未停止服务。`,
+      output: `预检通过：目标 ${installDir}；版本 ${bundle.version()}；${plan.services.length} 个服务；数据卷：${plan.volumes.map((volume) => volume.logical).join('、') || '无'}；预计备份空间约 ${(plan.requiredBackupBytes / 1024 / 1024 / 1024).toFixed(1)} GB。未上传部署文件，也未停止服务。${warningOutput}${switchOutput}`,
       durationSecs: Math.round((Date.now() - started) / 1000),
       status: null
     };
@@ -1289,6 +1399,13 @@ export async function deployVersionRemote(profile, hostConfig, options = {}) {
     await writeRemoteText(hostConfig, `${txn}/worker.sh`, versionDeployScript);
     await writeRemoteText(hostConfig, `${txn}/project-name`, plan.projectName);
     await writeRemoteText(hostConfig, `${txn}/project-lock`, projectLockPath(plan.projectName));
+    if (plan.previousProjectName && plan.previousProjectName !== plan.projectName) {
+      await writeRemoteText(
+        hostConfig,
+        `${txn}/previous-project-lock`,
+        projectLockPath(plan.previousProjectName)
+      );
+    }
     await writeRemoteText(hostConfig, `${txn}/baseline.sh`, deploymentBaselineScript);
     if (!/^[a-f0-9]{64}$/.test(plan.baseline)) {
       throw new DeployError('目标机预检缺少部署基线摘要', { code: 'PREFLIGHT_INCOMPLETE' });
@@ -1317,8 +1434,11 @@ export async function deployVersionRemote(profile, hostConfig, options = {}) {
   if (success) {
     await runRemote(hostConfig, `rm -rf -- ${shellQuote(incoming)}`, { timeoutMs: 60000 }).catch(() => {});
   }
+  const switchNote = plan.projectChanged
+    ? `；Compose 项目已从 ${plan.previousProjectName} 切换为 ${plan.projectName}，旧数据卷保留`
+    : '';
   const output = success
-    ? `完整版本部署成功：${bundle.version()}；事务 ${transaction.id}\n${log}`
+    ? `完整版本部署成功：${bundle.version()}${switchNote}；事务 ${transaction.id}\n${log}`
     : !transaction.deploymentStarted
       ? `本次部署在修改目标前已停止，目标文件与数据未被本次部署修改。失败原因：${transaction.error || '请查看执行详情'}\n${log}`
     : recovered
@@ -1335,7 +1455,11 @@ export async function deployVersionRemote(profile, hostConfig, options = {}) {
     recoveryFailed,
     error: transaction.error,
     output,
-    durationSecs: Math.round((Date.now() - started) / 1000)
+    durationSecs: Math.round((Date.now() - started) / 1000),
+    projectChanged: plan.projectChanged,
+    projectName: plan.projectName,
+    previousProjectName: plan.previousProjectName,
+    preservedVolumes: plan.preservedVolumes
   });
 }
 

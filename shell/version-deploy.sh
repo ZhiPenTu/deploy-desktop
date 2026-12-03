@@ -99,6 +99,23 @@ acquire_project_lock() {
     return 1
   fi
   printf '%s\n' "$$" > "$project_lock"
+  # 项目切换时旧项目也会被停止；同时锁住旧项目，避免另一目录的部署同时操作它。
+  [ -f "$TXN/previous-project-lock" ] || return 0
+  project_lock=$(cat "$TXN/previous-project-lock")
+  case "$project_lock" in
+    /tmp/deploy-desktop-project-locks/*.lock) ;;
+    *) echo '上一 Compose 项目锁路径无效' >&2; return 1 ;;
+  esac
+  [ ! -L "$project_lock" ] || { echo '上一 Compose 项目锁不能使用符号链接' >&2; return 1; }
+  directory=$(dirname -- "$project_lock")
+  [ ! -L "$directory" ] || { echo '上一 Compose 项目锁目录不能使用符号链接' >&2; return 1; }
+  mkdir -p -- "$directory"
+  exec 9>>"$project_lock"
+  if ! flock -n 9; then
+    echo '上一 Compose 项目正在其他部署目录执行任务' >&2
+    return 1
+  fi
+  printf '%s\n' "$$" > "$project_lock"
 }
 
 compose() {

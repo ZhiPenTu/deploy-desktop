@@ -52,6 +52,17 @@
         show-icon
       />
       <el-alert
+        v-if="review.projectChanged"
+        :title="`本次部署会切换 Compose 项目：${review.currentProjectName} -> ${review.projectName}`"
+        type="warning"
+        :closable="false"
+        show-icon
+      >
+        <p>
+          新版本使用自己的数据卷；新项目数据卷不存在时会从空白数据库开始。旧项目数据卷会保留，但不会自动迁移。需要旧数据时请先备份或迁移。
+        </p>
+      </el-alert>
+      <el-alert
         v-for="warning in review.warnings || []"
         :key="warning"
         :title="safeText(warning)"

@@ -74,13 +74,27 @@ pub fn resolve_compose_file(root: &Path) -> Option<std::path::PathBuf> {
 /// INSTALL is shell-quoted by the caller; all candidate names are fixed here.
 pub(crate) fn compose_location_script() -> String {
     let mut script = String::from("COMPOSE_FILE=\"\"\nDEPLOY=\"$INSTALL/deploy\"\n");
+    // 部署记录里的生效清单优先：低配版等不带通用文件名的清单只能从这里找回。
+    script.push_str(
+        "RECORD=\"$INSTALL/.deploy-desktop/deployed.json\"\n\
+if [ -f \"$RECORD\" ]; then\n\
+  STORED=$(sed -n 's/.*\"effectiveCompose\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$RECORD\" | head -n 1)\n\
+  case \"$STORED\" in\n\
+    \"\"|/*|..|../*|*/../*) ;;\n\
+    *) if [ -f \"$INSTALL/$STORED\" ]; then COMPOSE_FILE=\"$INSTALL/$STORED\"; fi ;;\n\
+  esac\n\
+fi\n\
+if [ -z \"$COMPOSE_FILE\" ]; then\n",
+    );
     for (index, name) in SEARCH_CANDIDATES.iter().enumerate() {
         let branch = if index == 0 { "if" } else { "elif" };
         script.push_str(&format!(
             "{branch} [ -f \"$INSTALL/{name}\" ]; then\n  COMPOSE_FILE=\"$INSTALL/{name}\"\n"
         ));
     }
-    script.push_str("fi\nif [ -n \"$COMPOSE_FILE\" ]; then DEPLOY=$(dirname \"$COMPOSE_FILE\"); fi\n");
+    script.push_str(
+        "fi\nfi\nif [ -n \"$COMPOSE_FILE\" ]; then DEPLOY=$(dirname \"$COMPOSE_FILE\"); fi\n",
+    );
     script
 }
 

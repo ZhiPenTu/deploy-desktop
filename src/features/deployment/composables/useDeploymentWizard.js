@@ -79,6 +79,7 @@ export function useDeploymentWizard(config, emit) {
     reviewError = ref(''),
     checkingReview = ref(false),
     reviewTab = ref('images');
+  const projectChange = ref(null);
 
   const bundlePlan = ref(null),
     imageMediaDir = ref(''),
@@ -637,7 +638,15 @@ export function useDeploymentWizard(config, emit) {
     const response = await invokeVersionDeployment(context, true);
     diagnostics.value = safeText(response.output);
     preflightMessage.value = safeText(response.output);
+    projectChange.value = response.projectChanged
+      ? {
+          previousName: response.previousProjectName || '',
+          name: response.projectName || '',
+          preservedVolumes: response.preservedVolumes || []
+        }
+      : null;
     preflightPassed.value = true;
+    return response;
   }
 
   async function runPreflight() {
@@ -646,6 +655,7 @@ export function useDeploymentWizard(config, emit) {
     operationError.value = '';
     preflightPassed.value = false;
     preflightMessage.value = '';
+    projectChange.value = null;
     let context;
     try {
       context = executionContext();
@@ -664,6 +674,7 @@ export function useDeploymentWizard(config, emit) {
     preflighting.value = true;
     operationError.value = '';
     result.value = null;
+    projectChange.value = null;
     try {
       context = executionContext();
       await preflight(context);
@@ -674,21 +685,24 @@ export function useDeploymentWizard(config, emit) {
     } finally {
       preflighting.value = false;
     }
-    const action = '完整版本部署';
+    const action = projectChange.value ? '切换版本并部署' : '完整版本部署';
     const serviceCount = bundlePlan.value?.services?.length || review.value?.services?.length || 0;
     const volumeNames = (bundlePlan.value?.dataVolumes || []).map((volume) => volume.name);
     const scope = `部署全部 ${serviceCount} 个服务，停止全部服务后冷备数据库数据并启动新版本；保留的数据卷：${volumeNames.join('、') || '无'}；失败时自动恢复上一版本`;
+    const switchNotice = projectChange.value
+      ? `检测到 Compose 项目将从 ${projectChange.value.previousName} 切换为 ${projectChange.value.name}。新版本使用自己的数据卷；新项目数据卷不存在时会从空白数据库开始。旧项目数据卷会保留，但不会自动迁移。`
+      : '';
     executing.value = true;
     try {
       try {
         await ElMessageBox.confirm(
           `目标：${context.label}；目录：${context.installDir}；版本：${
             context.version || '未标记'
-          }。${scope}。部署期间业务会短暂停机，失败恢复期间的新写入会撤回。是否继续？`,
+          }。${switchNotice}${scope}。部署期间业务会短暂停机，失败恢复期间的新写入会撤回。是否继续？`,
           `确认${action}`,
           {
             type: 'warning',
-            confirmButtonText: '开始部署',
+            confirmButtonText: projectChange.value ? '确认切换并部署' : '开始部署',
             cancelButtonText: '取消',
             closeOnClickModal: false
           }
@@ -700,7 +714,16 @@ export function useDeploymentWizard(config, emit) {
         phase.value = message;
       });
       phase.value = `正在${action}，请等待执行结果`;
-      const response = await invokeVersionDeployment(context, false);
+      const response = await invokeVersionDeployment(
+        projectChange.value
+          ? {
+              ...context,
+              allowProjectSwitch: true,
+              expectedPreviousProject: projectChange.value.previousName || ''
+            }
+          : context,
+        false
+      );
       diagnostics.value += `\n${safeText(response.output)}`;
       transaction.value = response.status || null;
       if (!response.success) {
@@ -840,5 +863,5 @@ export function useDeploymentWizard(config, emit) {
 
   const { progressStep, progressPercent, progressMessage, elapsedText } = executionFeedback;
 
-  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, installingDocker, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, installDocker, nextStep, previousStep, loadReview, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
+  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, installingDocker, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, installDocker, nextStep, previousStep, loadReview, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
 }

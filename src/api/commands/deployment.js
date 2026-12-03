@@ -160,11 +160,33 @@ export async function updateLocalDeployment(bundleDir, installDir, components, b
   return await invokeDesktop('update_local_deployment', { bundleDir, installDir, components, backup, dryRun });
 }
 
-export async function deployLocalVersion(bundleDir, installDir, dryRun = false) {
-  return await invokeDesktop('deploy_local_version', { bundleDir, installDir, dryRun });
+export async function deployLocalVersion(
+  bundleDir,
+  installDir,
+  dryRun = false,
+  allowProjectSwitch = false,
+  expectedPreviousProject = ''
+) {
+  return await invokeDesktop('deploy_local_version', {
+    bundleDir,
+    installDir,
+    dryRun,
+    allowProjectSwitch,
+    expectedPreviousProject
+  });
 }
 
-export async function deployRemoteVersion(host, port, user, keyPath, bundleDir, installDir, dryRun = false) {
+export async function deployRemoteVersion(
+  host,
+  port,
+  user,
+  keyPath,
+  bundleDir,
+  installDir,
+  dryRun = false,
+  allowProjectSwitch = false,
+  expectedPreviousProject = ''
+) {
   return await invokeDesktop('deploy_remote_version', {
     host,
     port,
@@ -172,7 +194,9 @@ export async function deployRemoteVersion(host, port, user, keyPath, bundleDir, 
     keyPath,
     bundleDir,
     installDir,
-    dryRun
+    dryRun,
+    allowProjectSwitch,
+    expectedPreviousProject
   });
 }
 

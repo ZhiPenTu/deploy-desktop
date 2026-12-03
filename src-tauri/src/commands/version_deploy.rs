@@ -34,6 +34,10 @@ pub struct VersionDeployResult {
     pub stage: String,
     pub version: String,
     pub previous_version: String,
+    pub project_changed: bool,
+    pub project_name: String,
+    pub previous_project_name: String,
+    pub preserved_volumes: Vec<String>,
     pub transaction_id: String,
     pub snapshot_dir: String,
     pub error: Option<String>,
@@ -62,6 +66,9 @@ struct FullDeployPlan {
     had_deployment: bool,
     previous_version: String,
     project_name: String,
+    project_changed: bool,
+    previous_project_name: String,
+    preserved_volumes: Vec<String>,
     incoming_config: Value,
     old_images: Vec<ImageSnapshot>,
     volumes: Vec<VolumePlan>,
@@ -91,9 +98,19 @@ pub async fn deploy_local_version(
     bundle_dir: String,
     install_dir: String,
     dry_run: bool,
+    allow_project_switch: Option<bool>,
+    expected_previous_project: Option<String>,
 ) -> Result<VersionDeployResult, String> {
+    let allow_project_switch = allow_project_switch.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        run_full_deploy(Some(&window), &bundle_dir, &install_dir, dry_run)
+        run_full_deploy(
+            Some(&window),
+            &bundle_dir,
+            &install_dir,
+            dry_run,
+            allow_project_switch,
+            expected_previous_project.as_deref(),
+        )
     })
     .await
     .map_err(|error| format!("完整版本部署任务执行失败：{error}"))?
@@ -109,7 +126,10 @@ pub async fn deploy_remote_version(
     bundle_dir: String,
     install_dir: String,
     dry_run: bool,
+    allow_project_switch: Option<bool>,
+    expected_previous_project: Option<String>,
 ) -> Result<VersionDeployResult, String> {
+    let allow_project_switch = allow_project_switch.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         super::remote_update::deploy_remote_full(
             &window,
@@ -120,6 +140,8 @@ pub async fn deploy_remote_version(
             bundle_dir,
             install_dir,
             dry_run,
+            allow_project_switch,
+            expected_previous_project.as_deref(),
         )
     })
     .await
@@ -227,6 +249,8 @@ fn run_full_deploy(
     bundle_dir: &str,
     install_dir: &str,
     dry_run: bool,
+    allow_project_switch: bool,
+    expected_previous_project: Option<&str>,
 ) -> Result<VersionDeployResult, String> {
     let started = Instant::now();
     progress(
@@ -251,11 +275,17 @@ fn run_full_deploy(
         deployment_tx::ensure_no_incomplete_transaction(&install_root)?;
         Some(lock)
     };
-    let plan = build_plan(bundle_dir, install_dir)?;
-    let _project_lock = if dry_run || plan.project_name.trim().is_empty() {
-        None
+    let plan = build_plan(
+        bundle_dir,
+        install_dir,
+        allow_project_switch,
+        dry_run,
+        expected_previous_project,
+    )?;
+    let _project_locks = if dry_run {
+        Vec::new()
     } else {
-        Some(DeploymentLock::acquire_project(&plan.project_name)?)
+        acquire_project_locks(&[&plan.project_name, &plan.previous_project_name])?
     };
     if !dry_run {
         validate_current_project_scope(&plan.install_root, &plan.deploy_dir, &plan.project_name)?;
@@ -291,6 +321,7 @@ fn run_full_deploy(
         &plan.old_compose_rel,
         &plan.new_compose_rel,
     )?;
+    transaction.previous_project_name = plan.previous_project_name.clone();
     transaction.old_images = plan.old_images.clone();
     transaction.services = plan.services.clone();
     transaction.previous_services = plan.old_services.clone();
@@ -300,7 +331,19 @@ fn run_full_deploy(
 
     let execution = execute_new_version(window, &plan, &mut transaction);
     match execution {
-        Ok(output) => {
+        Ok(mut output) => {
+            if plan.project_changed {
+                output.push_str(&format!(
+                    "\n项目切换：{} -> {}；旧项目数据卷保留：{}。",
+                    plan.previous_project_name,
+                    plan.project_name,
+                    if plan.preserved_volumes.is_empty() {
+                        "无".to_string()
+                    } else {
+                        plan.preserved_volumes.join("、")
+                    }
+                ));
+            }
             progress(
                 window,
                 "部署完成",
@@ -315,6 +358,10 @@ fn run_full_deploy(
                 stage: PHASE_COMMITTED.to_string(),
                 version: plan.bundle.version().to_string(),
                 previous_version: plan.previous_version.clone(),
+                project_changed: plan.project_changed,
+                project_name: plan.project_name.clone(),
+                previous_project_name: plan.previous_project_name.clone(),
+                preserved_volumes: plan.preserved_volumes.clone(),
                 transaction_id: transaction.id.clone(),
                 snapshot_dir: transaction.snapshot_dir.clone(),
                 error: None,
@@ -364,6 +411,10 @@ fn run_full_deploy(
                         stage: stage.clone(),
                         version: plan.bundle.version().to_string(),
                         previous_version: plan.previous_version.clone(),
+                        project_changed: plan.project_changed,
+                        project_name: plan.project_name.clone(),
+                        previous_project_name: plan.previous_project_name.clone(),
+                        preserved_volumes: plan.preserved_volumes.clone(),
                         transaction_id: transaction.id.clone(),
                         snapshot_dir: transaction.snapshot_dir.clone(),
                         error: Some(error.clone()),
@@ -406,6 +457,10 @@ fn run_full_deploy(
                         stage: stage.clone(),
                         version: plan.bundle.version().to_string(),
                         previous_version: plan.previous_version.clone(),
+                        project_changed: plan.project_changed,
+                        project_name: plan.project_name.clone(),
+                        previous_project_name: plan.previous_project_name.clone(),
+                        preserved_volumes: plan.preserved_volumes.clone(),
                         transaction_id: transaction.id.clone(),
                         snapshot_dir: transaction.snapshot_dir.clone(),
                         error: Some(format!(
@@ -652,6 +707,23 @@ fn project_id() -> String {
         .unwrap_or_default()
 }
 
+/// 项目切换会同时操作新旧两个 Compose 项目，两个项目锁都要持有到事务结束。
+fn acquire_project_locks(names: &[&str]) -> Result<Vec<DeploymentLock>, String> {
+    let mut unique: Vec<&str> = Vec::new();
+    for name in names {
+        let name = name.trim();
+        if name.is_empty() || unique.contains(&name) {
+            continue;
+        }
+        unique.push(name);
+    }
+    unique.sort_unstable();
+    unique
+        .into_iter()
+        .map(DeploymentLock::acquire_project)
+        .collect()
+}
+
 fn recover_local(
     window: Option<&tauri::Window>,
     install_dir: &str,
@@ -661,11 +733,10 @@ fn recover_local(
     let _lock = DeploymentLock::acquire(&install)?;
     let mut transaction = deployment_tx::incomplete_transaction(&install)?
         .ok_or_else(|| "未找到需要恢复的部署事务".to_string())?;
-    let _project_lock = if transaction.project_name.trim().is_empty() {
-        None
-    } else {
-        Some(DeploymentLock::acquire_project(&transaction.project_name)?)
-    };
+    let _project_locks = acquire_project_locks(&[
+        &transaction.project_name,
+        &transaction.previous_project_name,
+    ])?;
     if !transaction.project_name.trim().is_empty() {
         validate_current_project_scope(
             &install,
@@ -711,6 +782,10 @@ fn recover_local(
                 stage: PHASE_RECOVERING.to_string(),
                 version: transaction.version.clone(),
                 previous_version: transaction.previous_version.clone(),
+                project_changed: !transaction.previous_project_name.trim().is_empty(),
+                project_name: transaction.project_name.clone(),
+                previous_project_name: transaction.previous_project_name.clone(),
+                preserved_volumes: Vec::new(),
                 transaction_id: transaction.id.clone(),
                 snapshot_dir: transaction.snapshot_dir.clone(),
                 error: transaction.error.clone(),
@@ -754,6 +829,10 @@ fn recover_local(
                 stage: PHASE_RECOVERING.to_string(),
                 version: transaction.version.clone(),
                 previous_version: transaction.previous_version.clone(),
+                project_changed: !transaction.previous_project_name.trim().is_empty(),
+                project_name: transaction.project_name.clone(),
+                previous_project_name: transaction.previous_project_name.clone(),
+                preserved_volumes: Vec::new(),
                 transaction_id: transaction.id.clone(),
                 snapshot_dir: transaction.snapshot_dir.clone(),
                 error: Some(error.clone()),
@@ -1123,7 +1202,13 @@ fn transaction_compose_path(install: &Path, stored: &str) -> PathBuf {
     install.join(stored)
 }
 
-fn build_plan(bundle_dir: &str, install_dir: &str) -> Result<FullDeployPlan, String> {
+fn build_plan(
+    bundle_dir: &str,
+    install_dir: &str,
+    allow_project_switch: bool,
+    dry_run: bool,
+    expected_previous_project: Option<&str>,
+) -> Result<FullDeployPlan, String> {
     let bundle_root =
         fs::canonicalize(bundle_dir.trim()).map_err(|_| "无法访问交付包目录".to_string())?;
     let install_root = resolve_install_root(install_dir, false)?;
@@ -1227,15 +1312,64 @@ fn build_plan(bundle_dir: &str, install_dir: &str) -> Result<FullDeployPlan, Str
     if !had_deployment {
         validate_new_deployment_isolation(&incoming_config, false)?;
     }
+    let mut project_changed = false;
+    let mut previous_project_name = String::new();
+    let mut preserved_volumes: Vec<String> = Vec::new();
     let current_config = if let Some(compose) = &old_compose {
         let current = compose_config(&install_root, &deploy_dir, compose, false)?;
         let current_name = compose_project_name(&current)
             .ok_or_else(|| "当前 Compose 项目名称无法解析".to_string())?;
+        if allow_project_switch {
+            if let Some(expected) = expected_previous_project.map(str::trim).filter(|v| !v.is_empty()) {
+                if expected != current_name {
+                    return Err(format!(
+                        "确认切换时的旧 Compose 项目是 {expected}，但当前部署记录已是 {current_name}；目标状态在确认后发生变化，请重新核对后再部署"
+                    ));
+                }
+            }
+        }
         if current_name != project_name {
-            return Err(format!(
-                "新旧版本 Compose 项目名称不同（{} -> {}），会指向另一组数据卷，已阻止部署",
-                current_name, project_name
-            ));
+            // 停旧项目前先确认旧容器确实属于当前部署目录，避免误停其他目录的容器。
+            let old_scope = docker_checked(
+                &[
+                    "ps",
+                    "-a",
+                    "--filter",
+                    &format!("label=com.docker.compose.project={current_name}"),
+                    "--format",
+                    "{{.Label \"com.docker.compose.project.working_dir\"}}|{{.Label \"com.docker.compose.project.config_files\"}}",
+                ],
+                "检查上一版本 Compose 项目边界",
+                Duration::from_secs(60),
+            )?;
+            validate_project_container_scope(
+                &current_name,
+                &install_root,
+                &deploy_dir,
+                &old_scope,
+            )?;
+            if project_containers {
+                return Err(format!(
+                    "Compose 项目 {project_name} 在本部署目录已有容器，但当前部署记录属于 {current_name}；请先清理残留容器后再切换"
+                ));
+            }
+            if !allow_project_switch && !dry_run {
+                return Err(format!(
+                    "新旧版本 Compose 项目名称不同（{current_name} -> {project_name}）。切换后会使用另一组数据卷，旧项目数据不会自动迁移；请在核对页确认切换后再部署"
+                ));
+            }
+            project_changed = true;
+            previous_project_name = current_name.clone();
+            preserved_volumes = declared_volume_names(&current, &current_name);
+            warnings.push(if allow_project_switch {
+                format!(
+                    "已确认切换 Compose 项目：{current_name} -> {project_name}；旧项目数据卷保留，不会迁移到新项目，新版本使用自己的数据卷启动"
+                )
+            } else {
+                format!(
+                    "检测到 Compose 项目切换：{current_name} -> {project_name}；执行部署前需要确认，旧项目数据卷会保留但不会迁移到新项目"
+                )
+            });
         }
         Some(current)
     } else {
@@ -1262,6 +1396,8 @@ fn build_plan(bundle_dir: &str, install_dir: &str) -> Result<FullDeployPlan, Str
         &bundle,
         &incoming_config,
         current_config.as_ref(),
+        project_changed,
+        &preserved_volumes,
         &mut warnings,
     )?;
     let mut managed_paths: BTreeSet<String> = artifacts
@@ -1305,6 +1441,25 @@ fn build_plan(bundle_dir: &str, install_dir: &str) -> Result<FullDeployPlan, Str
     managed_paths.insert(new_compose_rel.clone());
     new_paths.insert(new_compose_rel.clone());
     retired_paths.retain(|path| !new_paths.contains(path));
+    // 项目切换时旧版本的数据卷会保留；旧清单路径与新清单不同时一并保留，
+    // 便于需要时手动启动旧项目。路径相同时新清单会覆盖旧清单，不能声称已保留。
+    if project_changed && old_compose_managed && !old_compose_rel.is_empty() {
+        let volumes = if preserved_volumes.is_empty() {
+            "无".to_string()
+        } else {
+            preserved_volumes.join("、")
+        };
+        if old_compose_rel == new_compose_rel {
+            warnings.push(format!(
+                "旧版本 Compose 清单与新清单路径相同（{old_compose_rel}），部署会覆盖该文件；如需保留旧项目的启动配置，请先复制该文件（旧数据卷：{volumes}）"
+            ));
+        } else {
+            retired_paths.remove(&old_compose_rel);
+            warnings.push(format!(
+                "已保留上一版本 Compose 清单 {old_compose_rel}；需要恢复旧版本时可使用该文件启动旧项目（旧数据卷：{volumes}）"
+            ));
+        }
+    }
     let retired_paths = minimal_retired_paths(retired_paths);
     validate_deployment_mounts(
         &bundle,
@@ -1400,6 +1555,9 @@ fn build_plan(bundle_dir: &str, install_dir: &str) -> Result<FullDeployPlan, Str
         had_deployment,
         previous_version,
         project_name,
+        project_changed,
+        previous_project_name,
+        preserved_volumes,
         incoming_config,
         old_images,
         volumes,
@@ -1447,6 +1605,18 @@ fn dry_run_output(plan: &FullDeployPlan) -> String {
     for warning in &plan.warnings {
         output.push_str(&format!("\n提示：{warning}。"));
     }
+    if plan.project_changed {
+        output.push_str(&format!(
+            "\n项目切换：{} -> {}；旧项目数据卷保留：{}。",
+            plan.previous_project_name,
+            plan.project_name,
+            if plan.preserved_volumes.is_empty() {
+                "无".to_string()
+            } else {
+                plan.preserved_volumes.join("、")
+            }
+        ));
+    }
     output
 }
 
@@ -1466,6 +1636,10 @@ fn result_without_transaction(
         stage: stage.to_string(),
         version: plan.bundle.version().to_string(),
         previous_version: plan.previous_version.clone(),
+        project_changed: plan.project_changed,
+        project_name: plan.project_name.clone(),
+        previous_project_name: plan.previous_project_name.clone(),
+        preserved_volumes: plan.preserved_volumes.clone(),
         transaction_id: String::new(),
         snapshot_dir: String::new(),
         error,
@@ -1480,6 +1654,8 @@ fn volume_plans(
     bundle: &Bundle,
     incoming: &Value,
     current: Option<&Value>,
+    project_changed: bool,
+    preserved_volumes: &[String],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<VolumePlan>, String> {
     let data = bundle
@@ -1523,6 +1699,11 @@ fn volume_plans(
             }
         }
         let exists = volume_exists(&actual)?;
+        if project_changed && exists {
+            warnings.push(format!(
+                "数据卷 {actual} 已存在，切换后会继续使用其中的现有数据"
+            ));
+        }
         // 首次部署允许复用归属一致的数据卷；不存在时由本次部署直接创建。
         // 事务按部署前的真实状态记录，失败回滚只清理本次新建的卷。
         if backup && exists {
@@ -1551,7 +1732,13 @@ fn volume_plans(
             }
         }
         if let Some(current) = current {
-            if resolved_volume_name(current, &volume.name, backup)? != actual {
+            if project_changed {
+                if preserved_volumes.iter().any(|name| name == &actual) {
+                    warnings.push(format!(
+                        "数据卷 {actual} 与上一项目的实际卷同名，切换后会继续使用该卷中的现有数据"
+                    ));
+                }
+            } else if resolved_volume_name(current, &volume.name, backup)? != actual {
                 return Err(format!(
                     "新旧版本的数据卷 {} 实际名称不一致，已停止部署",
                     volume.name
@@ -2173,6 +2360,35 @@ fn compose_project_name(config: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+/// Compose 配置解析后的实际卷名：显式 `name` 优先，否则按项目名补前缀。
+pub(crate) fn declared_volume_names(config: &Value, project_name: &str) -> Vec<String> {
+    config
+        .get("volumes")
+        .and_then(Value::as_object)
+        .map(|volumes| {
+            volumes
+                .iter()
+                .map(|(logical, volume)| {
+                    let external = volume.get("external").and_then(Value::as_bool) == Some(true);
+                    volume
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            if external {
+                                logical.clone()
+                            } else {
+                                format!("{project_name}_{logical}")
+                            }
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn active_service_configs(config: &Value) -> Vec<&Value> {
@@ -3394,6 +3610,21 @@ mod tests {
     }
 
     #[test]
+    fn declared_volume_names_add_project_prefix_only_without_explicit_name() {
+        let config = serde_json::json!({
+            "volumes": {
+                "db": {},
+                "shared": { "name": "shared-data" },
+                "ext": { "external": true }
+            }
+        });
+        let names = declared_volume_names(&config, "demo");
+        assert!(names.contains(&"demo_db".to_string()));
+        assert!(names.contains(&"shared-data".to_string()));
+        assert!(names.contains(&"ext".to_string()));
+    }
+
+    #[test]
     fn retired_non_empty_directories_are_preserved() {
         let root = std::env::temp_dir().join(format!(
             "version-deploy-retired-{}",
@@ -3481,6 +3712,8 @@ mod tests {
             v1.to_string_lossy().as_ref(),
             install.to_string_lossy().as_ref(),
             false,
+            false,
+            None,
         )
         .expect("首次部署应成功");
         assert!(first.success, "{:?}", first);
@@ -3519,6 +3752,8 @@ mod tests {
             v2.to_string_lossy().as_ref(),
             install.to_string_lossy().as_ref(),
             false,
+            false,
+            None,
         )
         .expect("升级部署应成功");
         assert!(second.success, "{:?}", second);
@@ -3583,6 +3818,8 @@ mod tests {
             v3.to_string_lossy().as_ref(),
             install.to_string_lossy().as_ref(),
             false,
+            false,
+            None,
         )
         .expect("失败部署应返回恢复结果");
         assert!(!failed.success, "新版本应启动失败：{failed:?}");
@@ -3635,7 +3872,7 @@ mod tests {
     fn real_bundle_preflight() {
         let bundle = std::env::var("DEPLOY_REAL_BUNDLE").expect("缺少 DEPLOY_REAL_BUNDLE");
         let install = std::env::var("DEPLOY_REAL_INSTALL").expect("缺少 DEPLOY_REAL_INSTALL");
-        match build_plan(&bundle, &install) {
+        match build_plan(&bundle, &install, false, true, None) {
             Ok(plan) => println!(
                 "预检通过：版本={} 服务={} 卷={} 备份空间={} 字节",
                 plan.bundle.version(),
@@ -3644,6 +3881,205 @@ mod tests {
                 plan.required_backup_bytes
             ),
             Err(error) => panic!("预检失败：{error}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "需要本机 Docker；运行 cargo test local_full_deploy_project_switch_smoke -- --ignored --nocapture"]
+    fn local_full_deploy_project_switch_smoke() {
+        let docker_ready = Command::new("docker")
+            .arg("info")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        assert!(docker_ready, "本机 Docker 不可用，无法执行项目切换冒烟测试");
+
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                % 1_000_000
+        );
+        let root = std::env::temp_dir().join(format!("deploy-switch-{suffix}"));
+        let install = root.join("install");
+        let project_a = format!("deploy-switch-a-{suffix}");
+        let project_b = format!("deploy-switch-b-{suffix}");
+        let port = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        fs::create_dir_all(&root).unwrap();
+        let _cleanup = SwitchSmokeCleanup {
+            projects: vec![project_a.clone(), project_b.clone()],
+            root: root.clone(),
+        };
+        let compose = install.join("deploy/docker-compose.yml");
+        let a = write_smoke_bundle(&root.join("bundle-a"), &project_a, port, "version-a", false);
+        let b = write_smoke_bundle(&root.join("bundle-b"), &project_b, port, "version-b", false);
+
+        let first = run_full_deploy(
+            None,
+            a.to_string_lossy().as_ref(),
+            install.to_string_lossy().as_ref(),
+            false,
+            false,
+            None,
+        )
+        .expect("旧项目首次部署应成功");
+        assert!(first.success, "{first:?}");
+        assert!(!first.project_changed);
+
+        wait_for_smoke_postgres(&project_a, &compose);
+        let created = compose_exec(
+            &project_a,
+            &compose,
+            "db",
+            &[
+                "psql",
+                "-U",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                "CREATE TABLE smoke(value text); INSERT INTO smoke VALUES ('kept');",
+            ],
+        );
+        assert!(created.0, "写入旧项目数据失败：{}", created.2);
+
+        let blocked = run_full_deploy(
+            None,
+            b.to_string_lossy().as_ref(),
+            install.to_string_lossy().as_ref(),
+            false,
+            false,
+            None,
+        )
+        .expect_err("未确认的项目切换必须被阻止");
+        assert!(
+            blocked.contains("新旧版本 Compose 项目名称不同") && blocked.contains("确认"),
+            "{blocked}"
+        );
+
+        let drifted = run_full_deploy(
+            None,
+            b.to_string_lossy().as_ref(),
+            install.to_string_lossy().as_ref(),
+            false,
+            true,
+            Some("some-other-project"),
+        )
+        .expect_err("确认后旧项目变化必须被阻止");
+        assert!(drifted.contains("确认切换时"), "{drifted}");
+
+        let switched = run_full_deploy(
+            None,
+            b.to_string_lossy().as_ref(),
+            install.to_string_lossy().as_ref(),
+            false,
+            true,
+            Some(&project_a),
+        )
+        .expect("确认后项目切换应成功");
+        assert!(switched.success, "{switched:?}");
+        assert!(switched.project_changed);
+        assert_eq!(switched.previous_project_name, project_a);
+        assert_eq!(switched.project_name, project_b);
+        assert!(switched.output.contains("项目切换"), "{}", switched.output);
+
+        let old_containers = Command::new("docker")
+            .args([
+                "ps",
+                "-aq",
+                "--filter",
+                &format!("label=com.docker.compose.project={project_a}"),
+            ])
+            .output()
+            .expect("检查旧项目容器");
+        assert!(
+            String::from_utf8_lossy(&old_containers.stdout)
+                .trim()
+                .is_empty(),
+            "旧项目容器应已停止并移除"
+        );
+        for volume in [format!("{project_a}-db"), format!("{project_a}-cache")] {
+            assert!(
+                Command::new("docker")
+                    .args(["volume", "inspect", &volume])
+                    .output()
+                    .expect("检查旧数据卷")
+                    .status
+                    .success(),
+                "旧数据卷 {volume} 应保留"
+            );
+        }
+
+        wait_for_smoke_postgres(&project_b, &compose);
+        let relation = compose_exec(
+            &project_b,
+            &compose,
+            "db",
+            &["psql", "-U", "postgres", "-tAc", "SELECT to_regclass('public.smoke')"],
+        );
+        assert!(relation.0, "读取新项目数据库失败：{}", relation.2);
+        assert!(
+            relation.1.trim().is_empty(),
+            "新项目应使用新的空数据库，而不是旧项目数据"
+        );
+
+        let switched_back = run_full_deploy(
+            None,
+            a.to_string_lossy().as_ref(),
+            install.to_string_lossy().as_ref(),
+            false,
+            true,
+            Some(&project_b),
+        )
+        .expect("切回旧项目应成功");
+        assert!(switched_back.success, "{switched_back:?}");
+        wait_for_smoke_postgres(&project_a, &compose);
+        let rows = compose_exec(
+            &project_a,
+            &compose,
+            "db",
+            &["psql", "-U", "postgres", "-tAc", "SELECT count(*) FROM smoke"],
+        );
+        assert!(rows.0, "读取切回后的数据库失败：{}", rows.2);
+        assert_eq!(rows.1.trim(), "1", "切回旧项目应继续使用原数据卷");
+    }
+
+    struct SwitchSmokeCleanup {
+        projects: Vec<String>,
+        root: PathBuf,
+    }
+
+    impl Drop for SwitchSmokeCleanup {
+        fn drop(&mut self) {
+            for project in &self.projects {
+                let containers = Command::new("docker")
+                    .args([
+                        "ps",
+                        "-aq",
+                        "--filter",
+                        &format!("label=com.docker.compose.project={project}"),
+                    ])
+                    .output();
+                if let Ok(output) = containers {
+                    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                    let ids: Vec<&str> = stdout.split_whitespace().collect();
+                    if !ids.is_empty() {
+                        let _ = Command::new("docker").arg("rm").arg("-f").args(ids).output();
+                    }
+                }
+                for suffix in ["db", "cache"] {
+                    let _ = Command::new("docker")
+                        .args(["volume", "rm", "-f", &format!("{project}-{suffix}")])
+                        .output();
+                }
+            }
+            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
@@ -3689,8 +4125,14 @@ mod tests {
     fn wait_for_smoke_postgres(project: &str, compose: &Path) {
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         loop {
-            let ready = compose_exec(project, compose, "db", &["pg_isready", "-U", "postgres"]);
-            if ready.0 {
+            // pg_isready 在 socket 目录已建立但尚未接受查询时也会成功，这里直接执行查询。
+            let ready = compose_exec(
+                project,
+                compose,
+                "db",
+                &["psql", "-U", "postgres", "-tAc", "SELECT 1"],
+            );
+            if ready.0 && ready.1.trim() == "1" {
                 return;
             }
             if std::time::Instant::now() >= deadline {
