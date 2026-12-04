@@ -16,7 +16,7 @@ use super::*;
 use crate::commands::bundle::{archive_metadata, read_archive_index, sha256_path, ArchiveIndex};
 use crate::core::backup;
 
-pub(super) const MAX_ARTIFACT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub(crate) const MAX_ARTIFACT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub(super) static BUNDLE_CACHE_LOCK: Mutex<()> = Mutex::new(());
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 pub(super) fn fetch_artifact_release_blocking(

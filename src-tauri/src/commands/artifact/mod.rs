@@ -16,6 +16,7 @@ mod model;
 mod store;
 mod yunxiao;
 
+pub(crate) use download::MAX_ARTIFACT_BYTES;
 use cache::*;
 use download::*;
 use model::*;

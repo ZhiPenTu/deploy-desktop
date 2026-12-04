@@ -49,22 +49,31 @@
       >
         <el-button size="small" @click="loadScan">重新读取</el-button>
       </el-alert>
+      <el-alert
+        v-if="scan?.manifestError"
+        :title="scan.manifestError"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="page-alert"
+      />
 
       <div class="card-surface media-summary">
         <div class="summary-main">
           <span class="summary-label">介质目录</span>
-          <code class="path-text">{{ mediaRootPath }}</code>
+          <code class="path-text">{{ mediaDir }}</code>
           <el-tag v-if="scan && !scan.writable" size="small" type="danger" effect="plain">
             不可写入
           </el-tag>
         </div>
-        <div class="summary-meta">
+        <div v-if="scan" class="summary-meta">
           <span>交付包 {{ artifactCount }} 个</span>
           <span>镜像包 {{ imageCount }} 个</span>
           <span>合计 {{ formatSize(scan?.totalBytes || 0) }}</span>
         </div>
-        <p v-if="scan && !scan.exists" class="summary-hint">
-          该目录还没有介质内容，首次写入时会创建「部署舱介质」文件夹。
+        <p v-else-if="scanning" class="summary-hint">正在读取所选目录</p>
+        <p v-if="scan && !scan.exists && !scan.entries.length && !scan.manifestError" class="summary-hint">
+          所选目录中还没有交付包，首次写入时会创建「部署舱介质」文件夹。
         </p>
       </div>
 
@@ -146,7 +155,6 @@ const artifactCount = computed(
 const imageCount = computed(
   () => (scan.value?.entries || []).filter((entry) => entry.kind === 'image').length
 );
-const mediaRootPath = computed(() => scan.value?.rootDir || mediaDir.value);
 
 async function loadBundles() {
   bundlesLoading.value = true;
@@ -212,7 +220,8 @@ async function chooseMediaDir() {
     const path = Array.isArray(selected) ? selected[0] : selected;
     if (!path) return;
     mediaDir.value = path;
-    activeTab.value = 'write';
+    scan.value = null;
+    activeTab.value = 'read';
     await loadScan();
   } catch {
     ElMessage.error('无法选择目录，请重试。');

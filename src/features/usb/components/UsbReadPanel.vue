@@ -4,7 +4,7 @@
       <div class="card-title-bar">
         <div>
           <h3>介质内容</h3>
-          <span class="hint">共 {{ entries.length }} 项，读取前会按介质清单校验文件</span>
+          <span class="hint">共 {{ entries.length }} 项，交付包在使用前会解压并完整校验</span>
         </div>
         <el-button :loading="loading" :disabled="busy" @click="emit('refresh')">
           <el-icon><Refresh /></el-icon>
@@ -94,7 +94,7 @@
 
       <div v-else-if="!loading && !error" class="empty-state">
         <span class="empty-title">介质中还没有可读取的内容</span>
-        <span class="empty-hint">先在「写入 USB」中选择本机交付包或镜像包写入，再在目标电脑上从这里读取。</span>
+        <span class="empty-hint">把原始交付包放到所选目录，或先在「写入 USB」中写入后再读取。</span>
       </div>
     </div>
 
@@ -157,8 +157,12 @@ async function deploy(row) {
       ElMessage.error(check.message);
       return;
     }
+    if (!check.filePath) throw new Error('找不到所选交付包，请刷新介质后重新选择。');
     progress.value = { percent: 40, message: '正在解压交付包', label: row.label };
-    const bundle = await prepareLocalArtifactBundle(row.filePath);
+    const bundle = await prepareLocalArtifactBundle(check.filePath);
+    if (row.version && bundle.version !== row.version) {
+      throw new Error('交付包版本已变化，请刷新介质后重新选择。');
+    }
     progress.value = { percent: 100, message: '已准备交付包', label: row.label };
     emit('deploy', {
       dir: bundle.dir,

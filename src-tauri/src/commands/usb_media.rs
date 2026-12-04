@@ -1,6 +1,6 @@
 //! USB 中转：把本机交付包与离线镜像包写入 USB 介质，或从介质读回用于部署更新。
 //!
-//! 介质目录固定在所选目录下的 `部署舱介质/`，结构如下：
+//! 写入的介质目录位于所选目录下的 `部署舱介质/`，结构如下：
 //!
 //! ```text
 //! 部署舱介质/
@@ -10,11 +10,12 @@
 //! ```
 //!
 //! 写入时先落同目录临时文件再改名，摘要与大小在复制过程中计算并写入清单；
-//! 读取时只接受清单内的相对路径，拒绝目录跳转、绝对路径与符号链接。
+//! 读取时兼容介质清单，也识别直接放在所选目录中的交付包。
 //! 介质内容只用于跨机转运，不保存凭据或制品源配置。
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use std::time::UNIX_EPOCH;
 use tauri::ipc::Channel;
 use tauri::AppHandle;
 
+use super::artifact::MAX_ARTIFACT_BYTES;
 use super::bundle::BundleMetadata;
 use crate::core::atomic_file;
 
@@ -30,6 +32,7 @@ const MEDIA_ROOT_NAME: &str = "部署舱介质";
 const MANIFEST_FILE: &str = "media.json";
 const ARTIFACT_DIR: &str = "artifacts";
 const IMAGE_DIR: &str = "images";
+const DIRECT_ARTIFACT_PREFIX: &str = "file:";
 const SCHEMA_VERSION: u32 = 1;
 const COPY_BUFFER: usize = 1024 * 1024;
 const PROGRESS_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
@@ -114,6 +117,7 @@ pub struct UsbMediaScan {
     pub writable: bool,
     pub entries: Vec<UsbEntryView>,
     pub total_bytes: u64,
+    pub manifest_error: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,6 +156,7 @@ pub struct UsbExportResult {
 pub struct UsbVerification {
     pub valid: bool,
     pub message: String,
+    pub file_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,22 +252,42 @@ pub async fn import_usb_image(
 fn scan_usb_media_blocking(media_dir: &str) -> Result<UsbMediaScan, String> {
     let roots = resolve_media(media_dir)?;
     let exists = roots.root.is_dir();
-    let writable = probe_writable(if exists { &roots.root } else { &roots.selected });
-    let entries = if exists {
-        load_manifest(&roots.root)?
-            .map(|manifest| manifest.entries)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let writable = roots.writable_parent();
+    let mut views = Vec::new();
+    let mut listed = HashSet::new();
+    let mut manifest_error = String::new();
 
-    let mut views = Vec::with_capacity(entries.len());
-    let mut total_bytes = 0u64;
-    for entry in entries {
-        let view = entry_view(&roots.root, &entry);
-        total_bytes += view.size_bytes;
-        views.push(view);
+    for (root, prefix) in roots.manifest_locations() {
+        match load_manifest(root) {
+            Ok(Some(manifest)) => {
+                for entry in manifest.entries {
+                    if let Some(relative) = safe_relative(&entry.file) {
+                        listed.insert(root.join(relative));
+                    }
+                    let mut view = entry_view(root, &entry);
+                    view.id = format!("{prefix}{}", entry.id);
+                    views.push(view);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => manifest_error = error,
+        }
     }
+
+    let files = fs::read_dir(&roots.selected)
+        .map_err(|error| format!("无法读取所选目录：{error}"))?;
+    for file in files.flatten() {
+        let path = file.path();
+        if !listed.contains(&path) {
+            if let Some(view) = direct_artifact_view(&path) {
+                views.push(view);
+            }
+        }
+    }
+
+    let total_bytes = views
+        .iter()
+        .fold(0u64, |sum, view| sum.saturating_add(view.size_bytes));
     views.sort_by(|left, right| {
         left.kind
             .cmp(&right.kind)
@@ -277,6 +302,39 @@ fn scan_usb_media_blocking(media_dir: &str) -> Result<UsbMediaScan, String> {
         writable,
         entries: views,
         total_bytes,
+        manifest_error,
+    })
+}
+
+fn direct_artifact_view(path: &Path) -> Option<UsbEntryView> {
+    let name = path.file_name()?.to_str()?;
+    if !is_direct_artifact_name(name) {
+        return None;
+    }
+    let file = fs::symlink_metadata(path).ok()?;
+    if !file.is_file() || file.len() > MAX_ARTIFACT_BYTES {
+        return None;
+    }
+    let metadata = super::bundle::archive_metadata(path)?;
+    let version = metadata.version.trim();
+    if version.is_empty() {
+        return None;
+    }
+    Some(UsbEntryView {
+        id: format!("{DIRECT_ARTIFACT_PREFIX}{name}"),
+        kind: String::from("artifact"),
+        label: display_label(&metadata),
+        version: version.to_string(),
+        product: metadata.product,
+        display_name: metadata.display_name,
+        images: Vec::new(),
+        file: name.to_string(),
+        file_path: path.to_string_lossy().into_owned(),
+        size_bytes: file.len(),
+        sha256: String::new(),
+        added_at: String::new(),
+        present: true,
+        issue: String::new(),
     })
 }
 
@@ -459,20 +517,13 @@ fn import_usb_image_blocking(
     on_event: &Channel<UsbProgress>,
 ) -> Result<UsbImageImport, String> {
     let roots = resolve_media(media_dir)?;
-    let manifest = load_manifest(&roots.root)?
-        .ok_or_else(|| "介质中没有可读取的内容，请先写入 USB".to_string())?;
-    let id = entry_id.trim();
-    let entry = manifest
-        .entries
-        .iter()
-        .find(|item| item.id == id)
-        .ok_or_else(|| "该内容已不在介质清单中，请刷新后重试".to_string())?;
+    let (root, entry) = listed_media_entry(&roots, entry_id)?;
     if entry.kind != "image" {
         return Err("该条目不是镜像包".to_string());
     }
 
-    let source = resolve_entry_file(&roots.root, entry)?;
-    let file_name = entry_file_name(entry)?;
+    let source = resolve_entry_file(root, &entry)?;
+    let file_name = entry_file_name(&entry)?;
     if !is_image_file(&file_name) {
         return Err("介质中的镜像包文件名无效，请重新写入".to_string());
     }
@@ -579,14 +630,27 @@ fn import_usb_image_blocking(
 
 fn verify_usb_entry_blocking(media_dir: &str, entry_id: &str) -> Result<UsbVerification, String> {
     let roots = resolve_media(media_dir)?;
-    let manifest = load_manifest(&roots.root)?
-        .ok_or_else(|| "介质中没有可读取的内容，请先写入 USB".to_string())?;
-    let entry = manifest
-        .entries
-        .iter()
-        .find(|item| item.id == entry_id.trim())
-        .ok_or_else(|| "该内容已不在介质清单中，请刷新后重试".to_string())?;
-    let source = resolve_entry_file(&roots.root, entry)?;
+    if let Some(name) = entry_id.strip_prefix(DIRECT_ARTIFACT_PREFIX) {
+        if !is_direct_artifact_name(name) {
+            return Err("所选交付包路径无效，请刷新介质后重新选择".to_string());
+        }
+        let listed = load_manifest(&roots.selected)
+            .ok()
+            .flatten()
+            .is_some_and(|manifest| manifest.entries.iter().any(|entry| entry.file.trim() == name));
+        if listed {
+            return Err("所选交付包已加入介质清单，请刷新介质后重新选择".to_string());
+        }
+        let path = roots.selected.join(name);
+        media_file_size(&roots.selected, Path::new(name))?;
+        return Ok(UsbVerification {
+            valid: true,
+            message: String::new(),
+            file_path: path.to_string_lossy().into_owned(),
+        });
+    }
+    let (root, entry) = listed_media_entry(&roots, entry_id)?;
+    let source = resolve_entry_file(root, &entry)?;
     let size = fs::metadata(&source)
         .map_err(|error| format!("读取介质文件失败：{error}"))?
         .len();
@@ -594,6 +658,7 @@ fn verify_usb_entry_blocking(media_dir: &str, entry_id: &str) -> Result<UsbVerif
         return Ok(UsbVerification {
             valid: false,
             message: String::from("文件大小与介质清单不一致，可能未写入完整"),
+            file_path: String::new(),
         });
     }
     let digest = super::bundle::sha256_path(&source)?;
@@ -601,12 +666,28 @@ fn verify_usb_entry_blocking(media_dir: &str, entry_id: &str) -> Result<UsbVerif
         return Ok(UsbVerification {
             valid: false,
             message: String::from("文件内容校验未通过，请重新写入 USB"),
+            file_path: String::new(),
         });
     }
     Ok(UsbVerification {
         valid: true,
         message: String::from("校验通过"),
+        file_path: source.to_string_lossy().into_owned(),
     })
+}
+
+fn listed_media_entry<'a>(
+    roots: &'a MediaRoots,
+    entry_id: &str,
+) -> Result<(&'a Path, MediaEntry), String> {
+    let (root, id) = roots
+        .manifest_locations()
+        .find_map(|(root, prefix)| entry_id.strip_prefix(prefix).map(|id| (root, id)))
+        .ok_or_else(|| "所选条目无效，请刷新介质后重试".to_string())?;
+    let entry = load_manifest(root)?
+        .and_then(|manifest| manifest.entries.into_iter().find(|item| item.id == id))
+        .ok_or_else(|| "该内容已不在介质清单中，请刷新后重试".to_string())?;
+    Ok((root, entry))
 }
 
 fn list_local_bundles_blocking(
@@ -928,14 +1009,19 @@ fn resolve_media_for_write(media_dir: &str, config_root: &Path) -> Result<MediaR
 }
 
 impl MediaRoots {
+    fn manifest_locations(&self) -> impl Iterator<Item = (&Path, &'static str)> {
+        std::iter::once((self.selected.as_path(), "selected:")).chain(
+            (self.root != self.selected).then_some((self.root.as_path(), "nested:")),
+        )
+    }
+
     fn writable_parent(&self) -> bool {
-        if self.root.is_dir() {
-            probe_writable(&self.root)
-        } else {
-            self.root
-                .parent()
-                .map(probe_writable)
-                .unwrap_or(false)
+        match fs::symlink_metadata(&self.root) {
+            Ok(metadata) => metadata.is_dir() && probe_writable(&self.root),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                probe_writable(&self.selected)
+            }
+            Err(_) => false,
         }
     }
 }
@@ -1025,20 +1111,15 @@ fn entry_view(root: &Path, entry: &MediaEntry) -> UsbEntryView {
     } else {
         String::new()
     };
-    if relative.is_some() {
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+    if let Some(relative) = relative.as_ref() {
+        match media_file_size(root, relative) {
+            Ok(size) => {
                 present = true;
-                if meta.len() != entry.size_bytes {
+                if size != entry.size_bytes {
                     issue = String::from("文件大小与清单不一致");
                 }
             }
-            Ok(_) => {
-                issue = String::from("介质中的条目不是普通文件");
-            }
-            Err(_) => {
-                issue = String::from("介质中缺少该文件");
-            }
+            Err(error) => issue = error,
         }
     }
     UsbEntryView {
@@ -1070,13 +1151,23 @@ fn entry_view(root: &Path, entry: &MediaEntry) -> UsbEntryView {
 fn resolve_entry_file(root: &Path, entry: &MediaEntry) -> Result<PathBuf, String> {
     let relative = safe_relative(&entry.file)
         .ok_or_else(|| String::from("介质清单中的文件路径无效，请重新写入 USB").to_string())?;
+    media_file_size(root, &relative)?;
+    Ok(root.join(relative))
+}
+
+fn media_file_size(root: &Path, relative: &Path) -> Result<u64, String> {
     let path = root.join(relative);
+    for parent in path.ancestors().skip(1).take_while(|parent| *parent != root) {
+        if !fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir()) {
+            return Err(String::from("介质中的文件目录不可读取，请检查是否包含符号链接"));
+        }
+    }
     let meta = fs::symlink_metadata(&path)
         .map_err(|_| String::from("介质中缺少该文件，请重新写入 USB"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !meta.is_file() {
         return Err(String::from("介质中的条目不是普通文件，请重新写入 USB"));
     }
-    Ok(path)
+    Ok(meta.len())
 }
 
 fn entry_file_name(entry: &MediaEntry) -> Result<String, String> {
@@ -1108,14 +1199,19 @@ fn safe_relative(raw: &str) -> Option<PathBuf> {
 }
 
 fn load_manifest(root: &Path) -> Result<Option<MediaManifest>, String> {
-    let path = root.join(MANIFEST_FILE);
-    if !path.is_file() {
+    if !fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir()) {
         return Ok(None);
+    }
+    let path = root.join(MANIFEST_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(String::from("无法读取介质清单，请确认 USB 已连接且未被占用")),
     }
     let content = fs::read_to_string(&path)
         .map_err(|_| String::from("无法读取介质清单，请确认 USB 已连接且未被占用"))?;
     let manifest = serde_json::from_str::<MediaManifest>(&content)
-        .map_err(|_| String::from("介质清单已损坏，请在资源管理器中删除 media.json 后重新写入"))?;
+        .map_err(|_| String::from("介质清单已损坏，请重新制作介质"))?;
     Ok(Some(manifest))
 }
 
@@ -1158,6 +1254,14 @@ fn is_image_file(name: &str) -> bool {
 fn is_artifact_archive_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".tgz") || lower.ends_with(".tar.gz")
+}
+
+fn is_direct_artifact_name(name: &str) -> bool {
+    !name.starts_with('.')
+        && name == name.trim()
+        && !name.contains('/')
+        && safe_relative(name).is_some()
+        && is_artifact_archive_name(name)
 }
 
 fn sanitize_name(raw: &str, fallback: &str) -> String {
@@ -1394,12 +1498,101 @@ mod tests {
         assert_eq!(scan.entries.len(), 1);
         assert!(scan.entries[0].present);
         assert_eq!(scan.entries[0].size_bytes, entry.size_bytes);
+        let verified = verify_usb_entry_blocking(
+            &roots.selected.display().to_string(),
+            &scan.entries[0].id,
+        )
+        .expect("校验介质条目");
+        assert!(verified.valid);
+        assert_eq!(verified.file_path, archive.display().to_string());
 
         fs::remove_file(&archive).unwrap();
         let missing = scan_usb_media_blocking(&roots.selected.display().to_string())
             .expect("读取介质");
         assert!(!missing.entries[0].present);
         assert!(missing.entries[0].issue.contains("缺少"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn selected_directory_lists_raw_archives_without_a_manifest() {
+        let base = std::env::temp_dir().join(format!(
+            "usb-media-direct-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bundle_dir = base.join("bundle");
+        fs::create_dir_all(bundle_dir.join("app")).unwrap();
+        fs::write(
+            bundle_dir.join("bundle.json"),
+            r#"{"metadata":{"product":"demo","displayName":"演示制品","version":"2.4.0","commit":"abcdef123456"}}"#,
+        )
+        .unwrap();
+        fs::write(bundle_dir.join("app/run.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+
+        let selected = base.join("usb");
+        let file = "演示制品-2.4.0.tgz";
+        let archive = selected.join(file);
+        write_test_archive(&bundle_dir, &archive);
+        let tar_gz = selected.join("演示制品-2.4.0.tar.gz");
+        fs::copy(&archive, &tar_gz).unwrap();
+        let unpacked = selected.join("2.4.0");
+        fs::create_dir_all(&unpacked).unwrap();
+        fs::copy(bundle_dir.join("bundle.json"), unpacked.join("bundle.json")).unwrap();
+        fs::write(selected.join("notes.txt"), b"notes").unwrap();
+        fs::copy(&archive, selected.join(".hidden.tgz")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&archive, selected.join("link.tgz")).unwrap();
+
+        let selected = selected.to_str().unwrap();
+        let scan = scan_usb_media_blocking(selected).expect("读取所选目录");
+        assert!(!scan.exists);
+        assert!(scan.manifest_error.is_empty());
+        assert_eq!(scan.entries.len(), 2);
+        let view = scan.entries.iter().find(|view| view.file == file).unwrap();
+        assert_eq!(view.id, format!("{DIRECT_ARTIFACT_PREFIX}{file}"));
+        assert_eq!(view.kind, "artifact");
+        assert_eq!(view.label, "演示制品");
+        assert_eq!(view.version, "2.4.0");
+        assert_eq!(view.file_path, archive.display().to_string());
+        assert!(view.present);
+        assert_eq!(scan.total_bytes, view.size_bytes * 2);
+
+        let verified = verify_usb_entry_blocking(selected, &view.id).expect("校验直接放入的交付包");
+        assert!(verified.valid);
+        assert_eq!(verified.file_path, archive.display().to_string());
+        assert!(verify_usb_entry_blocking(selected, "file:../x.tgz").is_err());
+        assert!(verify_usb_entry_blocking(selected, "file:notes.txt").is_err());
+        #[cfg(unix)]
+        assert!(verify_usb_entry_blocking(selected, "file:link.tgz").is_err());
+
+        let manifest = MediaManifest {
+            entries: vec![MediaEntry {
+                id: "registered".to_string(),
+                kind: "artifact".to_string(),
+                file: file.to_string(),
+                version: view.version.clone(),
+                size_bytes: view.size_bytes,
+                sha256: super::super::bundle::sha256_path(&archive).unwrap(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        save_manifest(Path::new(selected), &manifest).unwrap();
+        let scan = scan_usb_media_blocking(selected).unwrap();
+        assert_eq!(scan.entries.len(), 2);
+        assert!(scan.entries.iter().any(|view| view.id == "selected:registered"));
+        assert!(verify_usb_entry_blocking(selected, "selected:registered").unwrap().valid);
+        assert!(verify_usb_entry_blocking(selected, &view.id).is_err());
+
+        fs::write(Path::new(selected).join(MANIFEST_FILE), b"{").unwrap();
+        let scan = scan_usb_media_blocking(selected).unwrap();
+        assert_eq!(scan.entries.len(), 2);
+        assert!(!scan.manifest_error.is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }

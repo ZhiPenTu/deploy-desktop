@@ -24,7 +24,7 @@ const offlinePackage = {
 };
 
 const artifactEntry = {
-  id: 'artifact-1234567890abcdef',
+  id: 'nested:artifact-1234567890abcdef',
   kind: 'artifact',
   label: '演示产品',
   version: '1.2.3',
@@ -41,7 +41,7 @@ const artifactEntry = {
 };
 
 const imageEntry = {
-  id: 'image-abcdef1234567890',
+  id: 'nested:image-abcdef1234567890',
   kind: 'image',
   label: 'registry.demo/app_1.2.3.tar',
   version: '',
@@ -68,12 +68,13 @@ function mediaScan(entries) {
   };
 }
 
-async function openUsbPage(page) {
+async function openUsbPage(page, tab = 'write') {
   await page.goto('/');
   await page.locator('.nav-menu .nav-item', { hasText: 'USB 中转' }).click();
   await expect(page.locator('.page-title')).toHaveText('USB 中转');
   await page.locator('.header-actions').getByRole('button', { name: '选择介质目录' }).click();
-  await expect(page.locator('.media-summary .path-text')).toHaveText(mediaRoot);
+  await expect(page.locator('.media-summary .path-text')).toHaveText(mediaDir);
+  await page.locator('.el-tabs__item', { hasText: tab === 'read' ? '从 USB 读取' : '写入 USB' }).click();
 }
 
 test('写入 USB 会带上选中的交付包与镜像包，并刷新介质内容', async ({ page }) => {
@@ -151,12 +152,11 @@ test('从 USB 读取交付包会校验后带入部署向导', async ({ page }) =
     dialogPath: mediaDir,
     usbMedia: mediaScan([artifactEntry]),
     usbLocalBundles: [],
-    usbVerification: { valid: true, message: '校验通过' },
+    usbVerification: { valid: true, message: '校验通过', filePath: artifactEntry.filePath },
     preparedBundle: prepared
   });
 
-  await openUsbPage(page);
-  await page.locator('.el-tabs__item', { hasText: '从 USB 读取' }).click();
+  await openUsbPage(page, 'read');
   await page.getByRole('button', { name: '用于部署' }).click();
 
   await expect(page.locator('.crumb-current')).toHaveText('部署向导');
@@ -182,8 +182,7 @@ test('从 USB 复制镜像包到离线目录并提示结果', async ({ page }) =
     }
   });
 
-  await openUsbPage(page);
-  await page.locator('.el-tabs__item', { hasText: '从 USB 读取' }).click();
+  await openUsbPage(page, 'read');
   await page.getByRole('button', { name: '复制到离线目录' }).click();
 
   await expect(page.locator('.el-message__content', { hasText: '已复制到离线包目录' })).toBeVisible();
@@ -194,4 +193,56 @@ test('从 USB 复制镜像包到离线目录并提示结果', async ({ page }) =
       .map((item) => ({ mediaDir: item.args.mediaDir, entryId: item.args.entryId }))
   );
   expect(calls).toEqual([{ mediaDir, entryId: imageEntry.id }]);
+});
+
+test('所选目录直接识别原始交付包并带入部署向导', async ({ page }) => {
+  const file = '演示制品-2.4.0.tgz';
+  const version = '2.4.0';
+  const directEntry = {
+    ...artifactEntry,
+    id: `file:${file}`,
+    file,
+    filePath: `${mediaDir}/${file}`,
+    label: '演示制品',
+    displayName: '演示制品',
+    version,
+    sha256: '',
+    addedAt: ''
+  };
+  const prepared = {
+    dir: '/Users/demo/Library/Application Support/deploy-desktop/bundles/local/test',
+    version,
+    commit: 'abc1234',
+    md5: '',
+    sizeBytes: 111_575_040,
+    files: 6
+  };
+  await useDesktopBackend(page, {
+    dialogPath: mediaDir,
+    usbMedia: { ...mediaScan([directEntry]), exists: false },
+    usbLocalBundles: [],
+    usbVerification: { valid: true, message: '', filePath: directEntry.filePath },
+    preparedBundle: prepared
+  });
+
+  await page.goto('/');
+  await page.locator('.nav-menu .nav-item', { hasText: 'USB 中转' }).click();
+  await page.locator('.header-actions').getByRole('button', { name: '选择介质目录' }).click();
+  await expect(page.locator('.media-summary .path-text')).toHaveText(mediaDir);
+  await expect(page.locator('.el-tabs__item.is-active')).toHaveText('从 USB 读取');
+  await expect(page.locator('.usb-read .usb-table')).toContainText('演示制品');
+  await expect(page.locator('.usb-read .usb-table')).toContainText(version);
+  await expect(page.locator('.summary-hint')).toHaveCount(0);
+
+  await page.getByRole('button', { name: '用于部署' }).click();
+  await expect(page.locator('.crumb-current')).toHaveText('部署向导');
+  const calls = await page.evaluate(() =>
+    window.__deployTestCalls
+      .filter((item) => ['verify_usb_entry', 'prepare_local_artifact_bundle'].includes(item.command))
+      .map((item) => ({ command: item.command, args: item.args }))
+  );
+  expect(calls).toEqual([
+    { command: 'verify_usb_entry', args: { mediaDir, entryId: directEntry.id } },
+    { command: 'prepare_local_artifact_bundle', args: { path: directEntry.filePath } }
+  ]);
 });
