@@ -6,7 +6,7 @@ const mediaRoot = `${mediaDir}/部署舱介质`;
 const offlineDir = '/Users/demo/Documents/部署舱/离线镜像包';
 
 const localBundle = {
-  dir: '/Users/demo/Library/Application Support/deploy-desktop/bundles/source-1/1.2.3',
+  archive: '/Users/demo/Library/Application Support/deploy-desktop/bundles/source-1/1.2.3.tgz',
   label: '演示产品',
   product: 'demo',
   version: '1.2.3',
@@ -113,14 +113,14 @@ test('写入 USB 会带上选中的交付包与镜像包，并刷新介质内容
       .filter((item) => item.command === 'export_usb_media')
       .map((item) => ({
         mediaDir: item.args.mediaDir,
-        artifactDirs: item.args.artifactDirs,
+        artifactFiles: item.args.artifactFiles,
         imageFiles: item.args.imageFiles
       }))
   );
   expect(calls).toEqual([
     {
       mediaDir,
-      artifactDirs: [localBundle.dir],
+      artifactFiles: [localBundle.archive],
       imageFiles: [
         {
           path: `${offlineDir}/${offlinePackage.name}`,

@@ -12,10 +12,10 @@ export async function verifyUsbEntry(mediaDir, entryId) {
   return await invokeDesktop('verify_usb_entry', { mediaDir, entryId });
 }
 
-export async function exportUsbMedia(mediaDir, artifactDirs, imageFiles, onProgress) {
+export async function exportUsbMedia(mediaDir, artifactFiles, imageFiles, onProgress) {
   return await invokeWithProgress(
     'export_usb_media',
-    { mediaDir, artifactDirs, imageFiles },
+    { mediaDir, artifactFiles, imageFiles },
     onProgress
   );
 }

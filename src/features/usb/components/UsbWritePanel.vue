@@ -59,7 +59,7 @@
     <div class="card-surface usb-card">
       <div class="card-title-bar">
         <h3>本机交付包</h3>
-        <span class="hint">已下载或已解压的交付包，共 {{ localBundles.length }} 个</span>
+        <span class="hint">从制品源下载的原始交付包，共 {{ localBundles.length }} 个</span>
       </div>
 
       <el-alert v-if="bundlesError" :title="bundlesError" type="warning" :closable="false" show-icon />
@@ -68,7 +68,7 @@
         v-if="localBundles.length"
         ref="bundleTableRef"
         :data="localBundles"
-        row-key="dir"
+        row-key="archive"
         size="small"
         class="usb-table"
         @selection-change="(rows) => (bundleSelection = rows)"
@@ -94,7 +94,7 @@
         <el-table-column label="来源" min-width="140">
           <template #default="{ row }">
             <span :class="{ 'muted-text': !row.sourceName }">
-              {{ row.sourceName || '本机选择' }}
+              {{ row.sourceName || '本机下载' }}
             </span>
           </template>
         </el-table-column>
@@ -105,7 +105,7 @@
 
       <div v-else-if="!bundlesLoading && !bundlesError" class="empty-state">
         <span class="empty-title">暂无可写入的交付包</span>
-        <span class="empty-hint">在「制品中心」下载版本，或在部署向导中选择本机交付包后，这里会显示可写入的内容。</span>
+        <span class="empty-hint">在「制品中心」下载版本后，这里会显示可写入的原始交付包。</span>
       </div>
     </div>
 
@@ -232,7 +232,7 @@ async function writeSelected() {
     }));
     const result = await exportUsbMedia(
       props.mediaDir,
-      bundleSelection.value.map((row) => row.dir),
+      bundleSelection.value.map((row) => row.archive),
       imageFiles,
       (payload) => {
         progress.value = {

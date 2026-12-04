@@ -412,7 +412,11 @@ pub(super) fn download_artifact_blocking(
     }
     let safe_version = safe_version_key(&version);
 
-    let dest = dir.join("bundles").join(&id).join(&safe_version);
+    let source_dir = dir.join("bundles").join(&id);
+    fs::create_dir_all(&source_dir)
+        .map_err(|error| format!("创建交付包缓存目录失败：{error}"))?;
+    let dest = source_dir.join(&safe_version);
+    let archive = source_dir.join(format!("{safe_version}.tgz"));
     log::info!(
         target: "artifact",
         "开始下载交付包：来源={id} 版本={version} 运行=#{} 预计大小={} 字节 地址={}",
@@ -421,7 +425,11 @@ pub(super) fn download_artifact_blocking(
         crate::logging::safe_url(&download_url)
     );
 
-    let temp = std::env::temp_dir().join(format!("deploy-bundle-{}-{}.tgz", id, safe_version));
+    let temp = source_dir.join(format!(
+        ".download-{safe_version}-{}-{}.tgz",
+        std::process::id(),
+        now_millis()
+    ));
     let _ = on_event.send(DownloadProgress {
         stage: "download".to_string(),
         downloaded: 0,
@@ -461,10 +469,33 @@ pub(super) fn download_artifact_blocking(
     });
     log::info!(target: "artifact", "开始校验并解包交付包：来源={id} 版本={version}");
     let installed = install_artifact_archive(&temp, &dest, &version);
-    let _ = fs::remove_file(&temp);
     let mut bundle = match installed {
-        Ok(bundle) => bundle,
+        Ok(bundle) => {
+            if let Err(error) = persist_downloaded_archive(&temp, &archive) {
+                let _ = fs::remove_file(&temp);
+                log::error!(
+                    target: "artifact",
+                    "保存原始交付包失败：来源={id} 版本={version} 目标={}：{error}",
+                    archive.display()
+                );
+                return Err(format!("交付包已校验并解压，但保存原始压缩包失败：{error}"));
+            }
+            log::info!(
+                target: "artifact",
+                "原始交付包已保留：来源={id} 版本={version} 文件={}",
+                archive.display()
+            );
+            if let Err(error) = write_archive_metadata(&dest, &archive) {
+                log::warn!(
+                    target: "artifact",
+                    "保存原始交付包元数据失败：来源={id} 版本={version} 文件={}：{error}",
+                    archive.display()
+                );
+            }
+            bundle
+        }
         Err(error) => {
+            let _ = fs::remove_file(&temp);
             log::error!(target: "artifact", "交付包校验或解包失败：来源={id} 版本={version}：{error}");
             return Err(error);
         }
@@ -492,6 +523,53 @@ pub(super) fn download_artifact_blocking(
     bundle.md5 = digest;
     bundle.size_bytes = size;
     Ok(bundle)
+}
+
+/// 原包保留后写一份轻量元数据，USB 中转列表无需为读取版本信息而解压整个原包。
+fn write_archive_metadata(bundle_dir: &Path, archive: &Path) -> Result<(), String> {
+    let bundle = crate::commands::bundle::Bundle::load(bundle_dir)?;
+    let content = serde_json::to_string_pretty(bundle.metadata())
+        .map_err(|error| format!("生成原始交付包元数据失败：{error}"))?;
+    let sidecar = archive.with_extension("meta.json");
+    fs::write(&sidecar, content).map_err(|error| format!("写入原始交付包元数据失败：{error}"))
+}
+
+/// 把下载文件改名到同目录的稳定文件名；Windows 上目标已存在时先换出旧文件，
+/// 新文件保存失败则恢复旧文件，避免重下一次损坏的包后丢失上一次可用原包。
+fn persist_downloaded_archive(temporary: &Path, target: &Path) -> Result<(), String> {
+    if fs::rename(temporary, target).is_ok() {
+        return Ok(());
+    }
+    if !target.exists() {
+        return Err(format!("保存文件到磁盘失败：{}", target.display()));
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("archive");
+    let backup = target.with_file_name(format!(
+        ".{file_name}.previous-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    fs::rename(target, &backup)
+        .map_err(|error| format!("保留已有原始交付包失败：{error}"))?;
+    match fs::rename(temporary, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(error) => {
+            let restore = fs::rename(&backup, target);
+            match restore {
+                Ok(()) => Err(format!("保存原始交付包失败：{error}")),
+                Err(restore_error) => Err(format!(
+                    "保存原始交付包失败：{error}；恢复旧文件失败：{restore_error}"
+                )),
+            }
+        }
+    }
 }
 
 pub(super) fn count_files(dir: &Path) -> usize {
@@ -675,4 +753,29 @@ pub(super) fn remove_bundle_tree(
         dir: root.to_string_lossy().to_string(),
         freed_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_archive_replaces_the_previous_file() {
+        let base = std::env::temp_dir().join(format!(
+            "deploy-archive-persist-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let temporary = base.join(".download.tgz");
+        let target = base.join("1.2.3.tgz");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&temporary, b"new").unwrap();
+
+        persist_downloaded_archive(&temporary, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!temporary.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

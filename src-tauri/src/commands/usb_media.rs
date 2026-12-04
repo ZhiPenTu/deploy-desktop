@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use tauri::ipc::Channel;
@@ -33,6 +33,7 @@ const IMAGE_DIR: &str = "images";
 const SCHEMA_VERSION: u32 = 1;
 const COPY_BUFFER: usize = 1024 * 1024;
 const PROGRESS_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_BUNDLE_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -119,7 +120,7 @@ pub struct UsbMediaScan {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalBundleSummary {
-    pub dir: String,
+    pub archive: String,
     pub label: String,
     pub product: String,
     pub version: String,
@@ -224,7 +225,7 @@ pub async fn verify_usb_entry(media_dir: String, entry_id: String) -> Result<Usb
 pub async fn export_usb_media(
     app: AppHandle,
     media_dir: String,
-    artifact_dirs: Vec<String>,
+    artifact_files: Vec<String>,
     image_files: Vec<UsbImageInput>,
     on_event: Channel<UsbProgress>,
 ) -> Result<UsbExportResult, String> {
@@ -233,7 +234,7 @@ pub async fn export_usb_media(
         export_usb_media_blocking(
             &config_root,
             &media_dir,
-            artifact_dirs,
+            artifact_files,
             image_files,
             &on_event,
         )
@@ -293,11 +294,11 @@ fn scan_usb_media_blocking(media_dir: &str) -> Result<UsbMediaScan, String> {
 fn export_usb_media_blocking(
     config_root: &Path,
     media_dir: &str,
-    artifact_dirs: Vec<String>,
+    artifact_files: Vec<String>,
     image_files: Vec<UsbImageInput>,
     on_event: &Channel<UsbProgress>,
 ) -> Result<UsbExportResult, String> {
-    if artifact_dirs.is_empty() && image_files.is_empty() {
+    if artifact_files.is_empty() && image_files.is_empty() {
         return Err("请选择要写入 USB 的交付包或镜像包".to_string());
     }
 
@@ -307,8 +308,8 @@ fn export_usb_media_blocking(
     fs::create_dir_all(&roots.images).map_err(|error| format!("创建介质目录失败：{error}"))?;
 
     let mut manifest = load_manifest(&roots.root)?.unwrap_or_default();
-    let artifact_dirs = dedupe(artifact_dirs);
-    let artifact_total = artifact_dirs.len();
+    let artifact_files = dedupe(artifact_files);
+    let artifact_total = artifact_files.len();
     let total = artifact_total + image_files.len();
     let mut items = Vec::with_capacity(total);
     let mut written = 0usize;
@@ -316,20 +317,20 @@ fn export_usb_media_blocking(
     let mut used_names: Vec<String> = Vec::new();
     let stamp = timestamp_text();
 
-    for (index, raw_dir) in artifact_dirs.iter().enumerate() {
+    for (index, raw_file) in artifact_files.iter().enumerate() {
         let current = index + 1;
-        let source = PathBuf::from(raw_dir);
+        let source = PathBuf::from(raw_file);
         emit(
             on_event,
             "artifact",
             current,
             total,
-            raw_dir,
+            raw_file,
             progress_percent(index, total),
             "正在写入交付包",
             false,
         );
-        match write_artifact(
+        match write_artifact_archive(
             &roots,
             &source,
             &mut used_names,
@@ -340,7 +341,7 @@ fn export_usb_media_blocking(
                     "artifact",
                     current,
                     total,
-                    raw_dir,
+                    raw_file,
                     progress_percent(index, total) + percent / total.max(1),
                     "正在写入交付包",
                     false,
@@ -628,85 +629,83 @@ fn list_local_bundles_blocking(
         return Ok(Vec::new());
     }
 
-    let mut dirs = Vec::new();
-    collect_bundle_dirs(&bundles_root, 0, &mut dirs);
-    let mut seen = std::collections::HashSet::new();
-    let mut items = Vec::new();
-    for dir in dirs {
-        let Ok(canonical) = fs::canonicalize(&dir) else {
-            continue;
-        };
-        if !seen.insert(canonical) {
+    let mut candidates: Vec<(String, LocalBundleSummary)> = Vec::new();
+    let Ok(sources) = fs::read_dir(&bundles_root) else {
+        return Ok(Vec::new());
+    };
+    for source_entry in sources.flatten() {
+        let source_id = source_entry.file_name().to_string_lossy().to_string();
+        if source_id.is_empty() || source_id.starts_with('.') || source_id == "local" {
             continue;
         }
-        let Some(meta) = read_bundle_metadata(&dir) else {
+        let Ok(source_type) = source_entry.file_type() else {
             continue;
         };
-        let relative = dir.strip_prefix(&bundles_root).unwrap_or(&dir);
-        let source_id = relative
-            .components()
-            .next()
-            .and_then(|component| match component {
-                Component::Normal(name) => name.to_str(),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let source_name = source_names
-            .iter()
-            .find(|(id, _)| id == source_id)
-            .map(|(_, name)| name.clone())
-            .unwrap_or_default();
-        let label = display_label(&meta);
-        let commit = if meta.commit_short.trim().is_empty() {
-            meta.commit.trim().to_string()
-        } else {
-            meta.commit_short.trim().to_string()
+        if !source_type.is_dir() || source_type.is_symlink() {
+            continue;
+        }
+
+        let Ok(files) = fs::read_dir(source_entry.path()) else {
+            continue;
         };
-        items.push(LocalBundleSummary {
-            dir: dir.display().to_string(),
-            label,
-            product: meta.product.trim().to_string(),
-            version: meta.version.trim().to_string(),
-            commit,
-            source_name,
-            size_bytes: dir_size(&dir),
-            modified_ms: modified_ms(&dir),
-        });
+        for file in files.flatten() {
+            let file_name = file.file_name().to_string_lossy().to_string();
+            if file_name.starts_with('.') || !is_artifact_archive_name(&file_name) {
+                continue;
+            }
+            let path = file.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(bundle_meta) = read_archive_metadata(&path) else {
+                continue;
+            };
+            let version = bundle_meta.version.trim().to_string();
+            if version.is_empty() {
+                continue;
+            }
+            let source_name = source_names
+                .iter()
+                .find(|(id, _)| id == &source_id)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_default();
+            let label = display_label(&bundle_meta);
+            let commit = if bundle_meta.commit_short.trim().is_empty() {
+                bundle_meta.commit.trim().to_string()
+            } else {
+                bundle_meta.commit_short.trim().to_string()
+            };
+            candidates.push((
+                source_id.clone(),
+                LocalBundleSummary {
+                    archive: path.display().to_string(),
+                    label,
+                    product: bundle_meta.product.trim().to_string(),
+                    version,
+                    commit,
+                    source_name,
+                    size_bytes: meta.len(),
+                    modified_ms: modified_ms(&path),
+                },
+            ));
+        }
     }
-    items.sort_by(|left, right| right.modified_ms.cmp(&left.modified_ms));
+
+    candidates.sort_by(|left, right| right.1.modified_ms.cmp(&left.1.modified_ms));
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for (source_id, item) in candidates {
+        if seen.insert((source_id, item.version.clone())) {
+            items.push(item);
+        }
+    }
     Ok(items)
 }
 
-fn collect_bundle_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 4 {
-        return;
-    }
-    if dir.join("bundle.json").is_file() {
-        out.push(dir.to_path_buf());
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with('.')
-        {
-            continue;
-        }
-        collect_bundle_dirs(&entry.path(), depth + 1, out);
-    }
-}
-
-fn write_artifact(
+fn write_artifact_archive(
     roots: &MediaRoots,
     source: &Path,
     used_names: &mut Vec<String>,
@@ -720,43 +719,48 @@ fn write_artifact(
     let meta = fs::symlink_metadata(source)
         .map_err(|error| format!("无法读取所选交付包：{error}"))?;
     if meta.file_type().is_symlink() {
-        return Err(String::from("不能使用符号链接作为交付包，请选择实际目录"));
+        return Err(String::from(
+            "不能使用符号链接作为交付包，请选择制品源下载的原始压缩包",
+        ));
     }
-    if !meta.is_dir() {
-        return Err(String::from("所选交付包不是目录，请重新选择"));
+    if !meta.is_file() {
+        return Err(String::from("所选交付包不是原始压缩包，请重新选择"));
     }
     ensure_outside_media(source, &roots.root)?;
 
-    let bundle_meta = read_bundle_metadata(source)
-        .ok_or_else(|| String::from("交付包缺少可用的 bundle.json，请先确认本机交付包"))?;
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| String::from("交付包文件名无法识别，请重新下载"))?;
+    if !is_artifact_archive_name(source_name) {
+        return Err(String::from("只能写入 .tgz 或 .tar.gz 原始交付包"));
+    }
+    let bundle_meta = read_archive_metadata(source).ok_or_else(|| {
+        String::from("交付包缺少可用的 bundle.json，请从制品中心重新下载后重试")
+    })?;
     let version = bundle_meta.version.trim();
     if version.is_empty() {
         return Err(String::from("交付包未声明版本号，无法写入 USB"));
     }
     let label = display_label(&bundle_meta);
+    let (_, extension) = split_extension(source_name);
+    let extension = if extension.eq_ignore_ascii_case(".tar.gz") {
+        ".tar.gz"
+    } else {
+        ".tgz"
+    };
     let file_name = unique_name(
         used_names,
         &format!(
-            "{}-{}.tgz",
+            "{}-{}{}",
             sanitize_name(&label, "交付包"),
-            sanitize_name(version, "版本")
+            sanitize_name(version, "版本"),
+            extension
         ),
     );
     let target = roots.artifacts.join(&file_name);
     let relative = format!("{ARTIFACT_DIR}/{file_name}");
-    let temporary = temporary_path(&target);
-
-    let result = pack_bundle(source, &temporary).and_then(|(digest, size)| {
-        replace_file(&temporary, &target)?;
-        Ok((digest, size))
-    });
-    let (digest, size) = match result {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            return Err(error);
-        }
-    };
+    let (digest, size) = copy_file_hashed(source, &target, &mut progress)?;
     progress(100);
 
     Ok(MediaEntry {
@@ -820,87 +824,6 @@ fn write_image(
         sha256: digest,
         added_at: stamp.to_string(),
     })
-}
-
-fn pack_bundle(source: &Path, temporary: &Path) -> Result<(String, u64), String> {
-    let _ = fs::remove_file(temporary);
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temporary)
-        .map_err(|error| format!("创建介质文件失败：{error}"))?;
-    let sink = HashingWriter {
-        inner: file,
-        hasher: Sha256::new(),
-        bytes: 0,
-    };
-    let encoder = flate2::write::GzEncoder::new(sink, flate2::Compression::default());
-    let mut builder = tar::Builder::new(encoder);
-    builder.follow_symlinks(false);
-    append_tree(&mut builder, source, Path::new(""))?;
-    let encoder = builder
-        .into_inner()
-        .map_err(|error| format!("打包交付包失败：{error}"))?;
-    let sink = encoder
-        .finish()
-        .map_err(|error| format!("打包交付包失败：{error}"))?;
-    sink.inner
-        .sync_all()
-        .map_err(|error| format!("写入介质失败：{error}"))?;
-    let digest = sink.digest();
-    Ok((digest, sink.bytes))
-}
-
-fn append_tree<W: Write>(
-    builder: &mut tar::Builder<W>,
-    root: &Path,
-    relative: &Path,
-) -> Result<(), String> {
-    let current = if relative.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(relative)
-    };
-    let mut entries = fs::read_dir(&current)
-        .map_err(|error| format!("读取交付包目录失败：{error}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("读取交付包目录失败：{error}"))?;
-    entries.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
-
-    for entry in entries {
-        let name = entry
-            .file_name()
-            .to_str()
-            .map(str::to_string)
-            .ok_or_else(|| String::from("交付包含有无法识别的文件名"))?;
-        if name == ".DS_Store" {
-            continue;
-        }
-        let child = if relative.as_os_str().is_empty() {
-            PathBuf::from(&name)
-        } else {
-            relative.join(&name)
-        };
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|error| format!("读取交付包文件失败：{error}"))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!("交付包包含符号链接：{}", child.display()));
-        }
-        if meta.is_dir() {
-            builder
-                .append_path_with_name(&path, &child)
-                .map_err(|error| format!("打包交付包失败：{error}"))?;
-            append_tree(builder, root, &child)?;
-        } else if meta.is_file() {
-            builder
-                .append_path_with_name(&path, &child)
-                .map_err(|error| format!("打包交付包失败：{error}"))?;
-        } else {
-            return Err(format!("交付包包含无法打包的文件：{}", child.display()));
-        }
-    }
-    Ok(())
 }
 
 fn copy_file_hashed(
@@ -1218,9 +1141,47 @@ fn save_manifest(root: &Path, manifest: &MediaManifest) -> Result<(), String> {
     .map_err(|error| format!("保存介质清单失败：{error}"))
 }
 
-fn read_bundle_metadata(dir: &Path) -> Option<BundleMetadata> {
-    let content = fs::read_to_string(dir.join("bundle.json")).ok()?;
-    let value: Value = serde_json::from_str(&content).ok()?;
+fn read_archive_metadata(path: &Path) -> Option<BundleMetadata> {
+    let sidecar = path.with_extension("meta.json");
+    if let Ok(content) = fs::read_to_string(&sidecar) {
+        if let Ok(metadata) = serde_json::from_str::<BundleMetadata>(&content) {
+            if !metadata.product.trim().is_empty() && !metadata.version.trim().is_empty() {
+                return Some(metadata);
+            }
+        }
+    }
+
+    read_archive_bundle_metadata(path)
+}
+
+fn read_archive_bundle_metadata(path: &Path) -> Option<BundleMetadata> {
+    let file = fs::File::open(path).ok()?;
+    let mut archive = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
+    for entry in archive.entries().ok()? {
+        let mut entry = entry.ok()?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path_bytes = entry.path_bytes();
+        if path_bytes.as_ref() != b"bundle.json" && path_bytes.as_ref() != b"./bundle.json" {
+            continue;
+        }
+        let mut content = String::new();
+        entry
+            .by_ref()
+            .take(MAX_BUNDLE_METADATA_BYTES + 1)
+            .read_to_string(&mut content)
+            .ok()?;
+        if content.len() as u64 > MAX_BUNDLE_METADATA_BYTES {
+            return None;
+        }
+        let value: Value = serde_json::from_str(&content).ok()?;
+        return bundle_metadata_from_value(&value);
+    }
+    None
+}
+
+fn bundle_metadata_from_value(value: &Value) -> Option<BundleMetadata> {
     let metadata = value.get("metadata")?;
     let product = string_field(metadata, "product");
     let version = string_field(metadata, "version");
@@ -1267,6 +1228,11 @@ fn label_for_path(path: &Path) -> String {
 fn is_image_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".tar") || lower.ends_with(".tgz") || lower.ends_with(".tar.gz")
+}
+
+fn is_artifact_archive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".tgz") || lower.ends_with(".tar.gz")
 }
 
 fn sanitize_name(raw: &str, fallback: &str) -> String {
@@ -1385,28 +1351,6 @@ fn timestamp_text() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-fn dir_size(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            total += dir_size(&path);
-        } else if meta.is_file() {
-            total += meta.len();
-        }
-    }
-    total
-}
-
 fn modified_ms(path: &Path) -> u64 {
     fs::metadata(path)
         .and_then(|meta| meta.modified())
@@ -1414,31 +1358,6 @@ fn modified_ms(path: &Path) -> u64 {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
-}
-
-struct HashingWriter<W> {
-    inner: W,
-    hasher: Sha256,
-    bytes: u64,
-}
-
-impl<W> HashingWriter<W> {
-    fn digest(&self) -> String {
-        hex_digest(self.hasher.clone().finalize())
-    }
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let written = self.inner.write(buffer)?;
-        self.hasher.update(&buffer[..written]);
-        self.bytes += written as u64;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 #[cfg(test)]
@@ -1481,7 +1400,7 @@ mod tests {
     }
 
     #[test]
-    fn exported_artifact_round_trips_through_the_media_manifest() {
+    fn downloaded_artifact_is_copied_byte_for_byte() {
         let base = std::env::temp_dir().join(format!(
             "usb-media-test-{}-{}",
             std::process::id(),
@@ -1498,6 +1417,8 @@ mod tests {
         )
         .unwrap();
         fs::write(bundle_dir.join("app/run.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+        let source_archive = base.join("source.tgz");
+        write_test_archive(&bundle_dir, &source_archive);
 
         let root = base.join("usb").join(MEDIA_ROOT_NAME);
         fs::create_dir_all(root.join(ARTIFACT_DIR)).unwrap();
@@ -1510,27 +1431,26 @@ mod tests {
         };
 
         let mut used = Vec::new();
-        let entry = write_artifact(&roots, &bundle_dir, &mut used, "2026-01-01T00:00:00Z", |_| {})
-            .expect("写入交付包");
+        let entry = write_artifact_archive(
+            &roots,
+            &source_archive,
+            &mut used,
+            "2026-01-01T00:00:00Z",
+            |_| {},
+        )
+        .expect("写入交付包");
         assert_eq!(entry.kind, "artifact");
         assert_eq!(entry.version, "1.2.3");
         assert_eq!(entry.label, "演示产品");
 
         let archive = root.join(&entry.file);
         assert!(archive.is_file());
+        assert_eq!(
+            fs::read(&source_archive).unwrap(),
+            fs::read(&archive).unwrap()
+        );
         assert_eq!(entry.sha256, super::super::bundle::sha256_path(&archive).unwrap());
         assert_eq!(fs::metadata(&archive).unwrap().len(), entry.size_bytes);
-
-        let reader = std::fs::File::open(&archive).unwrap();
-        let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(reader));
-        let names: Vec<String> = tar
-            .entries()
-            .unwrap()
-            .flatten()
-            .map(|item| item.path().unwrap().display().to_string())
-            .collect();
-        assert!(names.iter().any(|name| name == "bundle.json"));
-        assert!(names.iter().any(|name| name == "app/run.sh"));
 
         let view = entry_view(&root, &entry);
         assert!(view.present);
@@ -1557,5 +1477,110 @@ mod tests {
         assert!(missing.entries[0].issue.contains("缺少"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_bundle_list_only_uses_downloaded_archives() {
+        let base = std::env::temp_dir().join(format!(
+            "usb-bundle-list-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bundles_root = base.join("bundles");
+        let source_dir = bundles_root.join("source-1");
+        let unpacked = source_dir.join("1.2.3");
+        fs::create_dir_all(unpacked.join("app")).unwrap();
+        fs::write(
+            unpacked.join("bundle.json"),
+            r#"{"metadata":{"product":"demo","displayName":"已解压副本","version":"1.2.3","commit":"abcdef123456"}}"#,
+        )
+        .unwrap();
+        fs::write(unpacked.join("app/run.sh"), b"#!/bin/sh\n").unwrap();
+        let staging = base.join("staging");
+        fs::create_dir_all(staging.join("app")).unwrap();
+        fs::write(
+            staging.join("bundle.json"),
+            r#"{"metadata":{"product":"demo","displayName":"演示产品","version":"1.2.3","commit":"abcdef123456"}}"#,
+        )
+        .unwrap();
+        fs::write(staging.join("app/run.sh"), b"#!/bin/sh\n").unwrap();
+        fs::create_dir_all(bundles_root.join("local/local-1/app")).unwrap();
+        fs::write(
+            bundles_root.join("local/local-1/bundle.json"),
+            r#"{"metadata":{"product":"demo","displayName":"手工选择","version":"9.9.9"}}"#,
+        )
+        .unwrap();
+
+        let archive = source_dir.join("1.2.3.tgz");
+        write_test_archive(&staging, &archive);
+
+        let items = list_local_bundles_blocking(
+            &base,
+            &[("source-1".to_string(), "云效流水线".to_string())],
+        )
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].archive, archive.display().to_string());
+        assert_eq!(items[0].label, "演示产品");
+        assert_eq!(items[0].version, "1.2.3");
+        assert_eq!(items[0].source_name, "云效流水线");
+        assert_eq!(items[0].size_bytes, fs::metadata(&archive).unwrap().len());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn archive_metadata_sidecar_takes_precedence_over_rescanning() {
+        let base = std::env::temp_dir().join(format!(
+            "usb-bundle-sidecar-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source_dir = base.join("bundles/source-1");
+        let staging = base.join("staging");
+        fs::create_dir_all(staging.join("app")).unwrap();
+        fs::write(
+            staging.join("bundle.json"),
+            r#"{"metadata":{"product":"demo","displayName":"原包内名称","version":"1.2.3"}}"#,
+        )
+        .unwrap();
+        fs::write(staging.join("app/run.sh"), b"#!/bin/sh\n").unwrap();
+        let archive = source_dir.join("1.2.3.tgz");
+        write_test_archive(&staging, &archive);
+        fs::write(
+            archive.with_extension("meta.json"),
+            r#"{"product":"demo","displayName":"下载时名称","version":"1.2.3","commit":"abc1234"}"#,
+        )
+        .unwrap();
+
+        let items = list_local_bundles_blocking(&base, &[]).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "下载时名称");
+        assert_eq!(items[0].commit, "abc1234");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn write_test_archive(bundle_dir: &Path, archive: &Path) {
+        if let Some(parent) = archive.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let file = fs::File::create(archive).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        builder
+            .append_path_with_name(bundle_dir.join("bundle.json"), "bundle.json")
+            .unwrap();
+        builder
+            .append_path_with_name(bundle_dir.join("app/run.sh"), "app/run.sh")
+            .unwrap();
+        let encoder = builder.into_inner().unwrap();
+        encoder.finish().unwrap();
     }
 }
