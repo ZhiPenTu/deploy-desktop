@@ -4,6 +4,9 @@
  */
 export function artifactFailureText(error, action) {
   const reason = String(error || '');
+  if (/磁盘空间不足|no space left on device|not enough space on the disk/i.test(reason)) {
+    return '本机磁盘空间不足，请清理空间后重试。';
+  }
   if (/令牌|鉴权|权限|401|403|token|unauthorized/i.test(reason)) {
     if (/目录|交付包/.test(action) && !/下载/.test(action)) {
       return '无法读取所选交付包，请确认文件访问权限后重试。';

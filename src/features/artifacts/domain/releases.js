@@ -11,7 +11,17 @@ export function releaseKey(item) {
 }
 
 export function localStatusText(row) {
-  return row?.localDir ? '已下载' : '未下载';
+  return isDownloaded(row) ? '已下载' : '未下载';
+}
+
+/** 版本是否已在本机：解压目录或下载保留的原包任一存在即可。 */
+export function isDownloaded(row) {
+  return Boolean(String(row?.localDir || '').trim() || String(row?.localArchive || '').trim());
+}
+
+/** 本机交付包路径：优先解压目录，其次下载保留的原包。 */
+export function localPath(row) {
+  return String(row?.localDir || '').trim() || String(row?.localArchive || '').trim();
 }
 
 /** 目录路径过长时只保留最后两级，避免撑破列表单元格。 */

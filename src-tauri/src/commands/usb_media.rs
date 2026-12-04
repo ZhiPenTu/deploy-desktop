@@ -14,7 +14,6 @@
 //! 介质内容只用于跨机转运，不保存凭据或制品源配置。
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
@@ -24,6 +23,7 @@ use std::time::UNIX_EPOCH;
 use tauri::ipc::Channel;
 use tauri::AppHandle;
 
+use super::bundle::BundleMetadata;
 use crate::core::atomic_file;
 
 const MEDIA_ROOT_NAME: &str = "部署舱介质";
@@ -33,7 +33,6 @@ const IMAGE_DIR: &str = "images";
 const SCHEMA_VERSION: u32 = 1;
 const COPY_BUFFER: usize = 1024 * 1024;
 const PROGRESS_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_BUNDLE_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -180,16 +179,6 @@ pub struct UsbImageInput {
     pub path: String,
     #[serde(default)]
     pub images: Vec<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct BundleMetadata {
-    product: String,
-    display_name: String,
-    version: String,
-    commit: String,
-    commit_short: String,
 }
 
 struct MediaRoots {
@@ -660,7 +649,7 @@ fn list_local_bundles_blocking(
             if !meta.is_file() || meta.file_type().is_symlink() {
                 continue;
             }
-            let Some(bundle_meta) = read_archive_metadata(&path) else {
+            let Some(bundle_meta) = super::bundle::cached_archive_metadata(&path) else {
                 continue;
             };
             let version = bundle_meta.version.trim().to_string();
@@ -735,7 +724,7 @@ fn write_artifact_archive(
     if !is_artifact_archive_name(source_name) {
         return Err(String::from("只能写入 .tgz 或 .tar.gz 原始交付包"));
     }
-    let bundle_meta = read_archive_metadata(source).ok_or_else(|| {
+    let bundle_meta = super::bundle::cached_archive_metadata(source).ok_or_else(|| {
         String::from("交付包缺少可用的 bundle.json，请从制品中心重新下载后重试")
     })?;
     let version = bundle_meta.version.trim();
@@ -1139,70 +1128,6 @@ fn save_manifest(root: &Path, manifest: &MediaManifest) -> Result<(), String> {
         atomic_file::FilePermission::Default,
     )
     .map_err(|error| format!("保存介质清单失败：{error}"))
-}
-
-fn read_archive_metadata(path: &Path) -> Option<BundleMetadata> {
-    let sidecar = path.with_extension("meta.json");
-    if let Ok(content) = fs::read_to_string(&sidecar) {
-        if let Ok(metadata) = serde_json::from_str::<BundleMetadata>(&content) {
-            if !metadata.product.trim().is_empty() && !metadata.version.trim().is_empty() {
-                return Some(metadata);
-            }
-        }
-    }
-
-    read_archive_bundle_metadata(path)
-}
-
-fn read_archive_bundle_metadata(path: &Path) -> Option<BundleMetadata> {
-    let file = fs::File::open(path).ok()?;
-    let mut archive = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
-    for entry in archive.entries().ok()? {
-        let mut entry = entry.ok()?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path_bytes = entry.path_bytes();
-        if path_bytes.as_ref() != b"bundle.json" && path_bytes.as_ref() != b"./bundle.json" {
-            continue;
-        }
-        let mut content = String::new();
-        entry
-            .by_ref()
-            .take(MAX_BUNDLE_METADATA_BYTES + 1)
-            .read_to_string(&mut content)
-            .ok()?;
-        if content.len() as u64 > MAX_BUNDLE_METADATA_BYTES {
-            return None;
-        }
-        let value: Value = serde_json::from_str(&content).ok()?;
-        return bundle_metadata_from_value(&value);
-    }
-    None
-}
-
-fn bundle_metadata_from_value(value: &Value) -> Option<BundleMetadata> {
-    let metadata = value.get("metadata")?;
-    let product = string_field(metadata, "product");
-    let version = string_field(metadata, "version");
-    if product.trim().is_empty() || version.trim().is_empty() {
-        return None;
-    }
-    Some(BundleMetadata {
-        product,
-        display_name: string_field(metadata, "displayName"),
-        version,
-        commit: string_field(metadata, "commit"),
-        commit_short: string_field(metadata, "commitShort"),
-    })
-}
-
-fn string_field(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
 }
 
 fn display_label(meta: &BundleMetadata) -> String {

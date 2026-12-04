@@ -507,7 +507,7 @@ export async function downloadArtifact(source, release, options = {}) {
       const installed = await installArtifactArchive(archive, destination, version);
       await mutateArtifactSources((sources) => {
         const target = sources.find((item) => item.id === source.id);
-        if (target) {
+        if (target && sourceSignature(target) === sourceSignature(source) && target.version === source.version) {
           target.lastVersion = installed.version;
           target.lastBundleDir = installed.dir;
           target.hasToken = Boolean(source.hasToken);

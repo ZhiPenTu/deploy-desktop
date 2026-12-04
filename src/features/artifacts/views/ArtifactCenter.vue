@@ -86,7 +86,6 @@
       :loading="detailLoading"
       :error="detailError"
       :target="remoteTarget"
-      :deploying="loadingVersionKey === releaseKey(detailRelease)"
       @closed="resetDetail"
       @open-run="openRunUrl"
       @deploy="deployLocalVersion"
@@ -110,7 +109,6 @@ import {
   listArtifactReleases,
   listCachedArtifactReleases,
   listArtifactSources,
-  openArtifactBundleVersion,
   inspectBundlePlan,
   openArtifactRunUrl
 } from '../../../api/tauri.js';
@@ -118,7 +116,9 @@ import { reloadProjectState } from '../../connections/state.js';
 import { errorText } from '../../../shared/errors.js';
 import {
   artifactSizeText,
+  isDownloaded,
   isBundleDirInUse,
+  localPath,
   releaseKey,
   versionText
 } from '../domain/releases.js';
@@ -143,7 +143,6 @@ const releasesError = ref('');
 const releasePage = ref(0);
 const hasMore = ref(false);
 const loadingMore = ref(false);
-const loadingVersionKey = ref('');
 const releaseVisible = ref(false);
 const release = ref(null);
 const releaseSource = ref(null);
@@ -174,7 +173,9 @@ const remoteTarget = computed(() => {
 });
 
 function isInUse(row) {
-  return isBundleDirInUse(props.connection.bundleDir, row.lastBundleDir);
+  const boundDir = String(props.connection.bundleDir || '').replaceAll('\\', '/');
+  const cacheDir = String(row.localCacheDir || '').replaceAll('\\', '/');
+  return isBundleDirInUse(boundDir, cacheDir);
 }
 
 async function showReleaseDetail(row) {
@@ -185,8 +186,7 @@ async function showReleaseDetail(row) {
 }
 
 async function loadDetailPlan() {
-  const row = detailRelease.value;
-  const dir = String(row?.localDir || '').trim();
+  const dir = String(detailRelease.value?.localDir || '').trim();
   const requestId = ++detailRequestId;
   detailPlan.value = null;
   detailError.value = '';
@@ -219,9 +219,7 @@ function resetDetail() {
 
 function downloadFromDetail() {
   const row = detailRelease.value;
-  if (!row) return;
-  detailVisible.value = false;
-  openRelease(row);
+  if (row && openRelease(row)) detailVisible.value = false;
 }
 
 async function loadSources() {
@@ -329,6 +327,7 @@ async function refreshActive() {
   try {
     await loadSources();
     if (activeSource.value) {
+      await loadCachedReleases();
       await loadReleases({ reset: true });
     }
   } finally {
@@ -343,9 +342,10 @@ function loadMore() {
 
 async function removeLocal(row) {
   const inUse = isInUse(row);
+  const cacheDir = row.localCacheDir || row.lastBundleDir || row.lastBundleArchive || '';
   const message = inUse
-    ? `确认删除该制品源的本地交付包？\n\n${row.lastBundleDir}\n\n该包当前正在使用，删除后需要重新下载并选择交付包。`
-    : `确认删除该制品源的本地交付包？\n\n${row.lastBundleDir}\n\n本地缓存的全部版本都会被删除，云端制品不受影响。`;
+    ? `确认删除该制品源的本地交付包？\n\n${cacheDir}\n\n本地缓存中有正在使用的交付包，删除后需要重新下载并选择交付包。`
+    : `确认删除该制品源的本地交付包？\n\n${cacheDir}\n\n本地缓存的全部版本都会被删除，云端制品不受影响。`;
   try {
     await ElMessageBox.confirm(message, '清理本地缓存', {
       type: 'warning',
@@ -359,12 +359,11 @@ async function removeLocal(row) {
   removingId.value = row.id;
   try {
     const result = await deleteLocalBundle(row.id);
-    if (inUse) {
-      await reloadProjectState();
-    }
+    await reloadProjectState();
     ElMessage.success(`已清理本地交付包，释放 ${artifactSizeText(result.freedBytes)}`);
     await loadSources();
     if (activeSource.value) {
+      await loadCachedReleases();
       await loadReleases({ reset: true });
     }
   } catch (error) {
@@ -375,6 +374,10 @@ async function removeLocal(row) {
 }
 
 function openRelease(row) {
+  if (downloading.value) {
+    ElMessage.info('已有交付包正在下载，请等待下载完成');
+    return false;
+  }
   releaseSource.value = activeSource.value;
   release.value = row;
   bundle.value = null;
@@ -383,10 +386,13 @@ function openRelease(row) {
   progress.stage = '';
   progress.phase = '';
   releaseVisible.value = true;
+  return true;
 }
 
 async function download() {
-  if (!release.value || !releaseSource.value) return;
+  if (downloading.value || !release.value || !releaseSource.value) return;
+  const selected = release.value;
+  const source = releaseSource.value;
   downloading.value = true;
   progress.percent = 0;
   progress.stage = '准备下载';
@@ -394,16 +400,16 @@ async function download() {
   bundle.value = null;
   downloadError.value = '';
   try {
-    const result = await downloadArtifact(releaseSource.value.id, release.value, (event) => {
+    const result = await downloadArtifact(source.id, selected, (event) => {
       progress.phase = event.stage;
       if (event.stage === 'download') {
         const total = Number(event.total || 0);
         const done = Number(event.downloaded || 0);
         progress.percent = total > 0 ? Math.min(99, Math.round((done / total) * 100)) : 0;
         progress.stage = `下载中 ${artifactSizeText(done)} / ${artifactSizeText(total)}`;
-      } else if (event.stage === 'extract') {
+      } else if (event.stage === 'verify') {
         progress.percent = 99;
-        progress.stage = '校验并解包';
+        progress.stage = '正在校验压缩包';
       } else if (event.stage === 'done') {
         progress.percent = 100;
         progress.stage = '完成';
@@ -412,7 +418,12 @@ async function download() {
     bundle.value = result;
     progress.percent = 100;
     progress.stage = '完成';
-    ElMessage.success('交付包已下载并校验通过');
+    ElMessage.success('原始交付包已下载');
+    if (activeSourceId.value === source.id) {
+      releases.value = releases.value.map((item) =>
+        item.version === result.version ? { ...item, localArchive: result.archive, localDir: '' } : item
+      );
+    }
     await loadSources();
     if (activeSource.value) {
       await loadReleases({ reset: true });
@@ -428,31 +439,21 @@ async function download() {
   }
 }
 
-/** 把交付包带入部署向导，由向导完成环境检测、清单比对与部署确认。 */
-function openDeployment(dir, version, sourceName) {
-  const bundleDir = String(dir || '').trim();
-  if (!bundleDir) return;
-  const versionLabel = versionText({ version });
+function openDeployment(row, source) {
+  if (!source || !isDownloaded(row)) return;
+  const versionLabel = versionText(row);
   emit('go-wizard', {
-    dir: bundleDir,
-    version: String(version || '').trim(),
-    label: sourceName ? `${sourceName}（${versionLabel}）` : versionLabel
+    sourceId: source.id,
+    version: row.version,
+    path: localPath(row),
+    archive: !row.localDir && Boolean(row.localArchive),
+    label: `${source.name}（${versionLabel}）`
   });
   ElMessage.success('已选择该版本，请在部署向导中确认目标后执行部署');
 }
 
-async function deployLocalVersion(row) {
-  const source = activeSource.value;
-  if (!source || !row?.localDir) return;
-  loadingVersionKey.value = releaseKey(row);
-  try {
-    const result = await openArtifactBundleVersion(source.id, row.version || 'manual');
-    openDeployment(result.dir, result.version || row.version || '', source.name);
-  } catch (error) {
-    ElMessage.error(errorText(error));
-  } finally {
-    loadingVersionKey.value = '';
-  }
+function deployLocalVersion(row) {
+  openDeployment(row, activeSource.value);
 }
 
 function goSourceSettings() {
@@ -466,7 +467,7 @@ function openRuntimeLogs() {
 function deployBundle() {
   if (!bundle.value) return;
   releaseVisible.value = false;
-  openDeployment(bundle.value.dir, bundle.value.version, releaseSource.value?.name || activeSource.value?.name);
+  openDeployment({ version: bundle.value.version, localArchive: bundle.value.archive }, releaseSource.value);
 }
 
 async function openRunUrl(item) {

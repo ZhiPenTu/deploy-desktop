@@ -23,12 +23,15 @@
         <span class="label">本地版本</span>
         <span class="value">
           {{ localStatusText(release) }}
-          <span v-if="release.localDir" class="detail-path">{{ shortPath(release.localDir) }}</span>
+          <span v-if="localPath(release)" class="detail-path">{{ shortPath(localPath(release)) }}</span>
         </span>
       </div>
 
-      <p v-if="!release.localDir" class="detail-hint">
-        该版本尚未下载到本机。下载并解包后即可查看交付包链路与部署内容。
+      <p v-if="!isDownloaded(release)" class="detail-hint">
+        该版本尚未下载到本机。
+      </p>
+      <p v-else-if="!release.localDir" class="detail-hint">
+        原始交付包已下载。部署向导将在解压并校验后展示部署内容。
       </p>
       <div v-else-if="loading" v-loading="true" class="plan-loading card-surface">
         <span>正在读取交付包内容</span>
@@ -43,19 +46,18 @@
       </el-button>
       <el-button @click="close">关闭</el-button>
       <el-button
-        v-if="release && release.localDir"
+        v-if="release && isDownloaded(release)"
         type="primary"
-        :loading="deploying"
         @click="emit('deploy', release)"
       >
         部署
       </el-button>
       <el-button
-        v-else-if="release && !release.localDir && release.downloadUrl"
+        v-else-if="release && !isDownloaded(release) && release.downloadUrl"
         type="primary"
         @click="emit('download', release)"
       >
-        下载并解包
+        下载
       </el-button>
     </template>
   </el-dialog>
@@ -64,7 +66,14 @@
 <script setup>
 import { computed } from 'vue';
 import BundlePlanPanel from './BundlePlanPanel.vue';
-import { artifactTimeText, localStatusText, shortPath, versionText } from '../domain/releases.js';
+import {
+  artifactTimeText,
+  isDownloaded,
+  localPath,
+  localStatusText,
+  shortPath,
+  versionText
+} from '../domain/releases.js';
 
 const props = defineProps({
   visible: { type: Boolean, default: false },
@@ -72,8 +81,7 @@ const props = defineProps({
   plan: { type: Object, default: null },
   loading: { type: Boolean, default: false },
   error: { type: String, default: '' },
-  target: { type: Object, default: null },
-  deploying: { type: Boolean, default: false }
+  target: { type: Object, default: null }
 });
 
 const emit = defineEmits(['update:visible', 'closed', 'open-run', 'deploy', 'download']);

@@ -142,7 +142,7 @@ function navigateTab(tab) {
   currentTab.value = tab;
 }
 function openWizardWithBundle(preset) {
-  wizardPreset.value = preset?.dir ? preset : null;
+  wizardPreset.value = preset?.dir || preset?.sourceId ? preset : null;
   navigateTab('wizard');
 }
 const activeLogContainer = ref('');

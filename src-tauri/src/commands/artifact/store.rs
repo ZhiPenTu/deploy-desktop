@@ -25,16 +25,32 @@ pub(super) fn load_sources(app: &AppHandle) -> Result<Vec<ArtifactSource>, Strin
     Ok(file.map(|file| file.sources).unwrap_or_default())
 }
 
-pub(super) fn store_sources(app: &AppHandle, sources: &[ArtifactSource]) -> Result<(), String> {
-    let path = sources_path(app)?;
-    crate::core::json_store::save(
-        &path,
-        &SourceFile {
-            sources: sources.to_vec(),
-        },
+pub(super) fn update_sources(
+    app: &AppHandle,
+    mutate: impl FnOnce(&mut Vec<ArtifactSource>) -> Result<(), String>,
+) -> Result<(), String> {
+    crate::core::json_store::update(
+        &sources_path(app)?,
+        SourceFile::default(),
         "制品源配置",
         crate::core::atomic_file::FilePermission::Default,
+        |file| mutate(&mut file.sources),
     )
+    .map(|_| ())
+}
+
+pub(super) fn current_source<'a>(
+    sources: &'a mut [ArtifactSource],
+    expected: &ArtifactSource,
+) -> Result<&'a mut ArtifactSource, String> {
+    sources
+        .iter_mut()
+        .find(|source| source.id == expected.id)
+        .filter(|source| {
+            archive_source_key(source) == archive_source_key(expected)
+                && source.version == expected.version
+        })
+        .ok_or_else(|| "制品源已变更，请刷新后重试".to_string())
 }
 
 pub(super) fn secrets_file(dir: &Path) -> PathBuf {
@@ -221,7 +237,7 @@ pub(super) fn migrate_legacy_tokens(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let mut tokens = read_token_library(&dir)?;
-    let mut changed = false;
+    let mut migrated = Vec::new();
 
     for source in sources.iter_mut() {
         if !source.token_id.trim().is_empty() {
@@ -264,15 +280,24 @@ pub(super) fn migrate_legacy_tokens(app: &AppHandle) -> Result<(), String> {
             }
         };
 
-        source.token_id = token_id;
-        source.has_token = true;
+        migrated.push((source.id.clone(), token_id));
         secret_delete(&dir, &source.id)?;
-        changed = true;
     }
 
-    if changed {
+    if !migrated.is_empty() {
         write_token_library(&dir, &tokens)?;
-        store_sources(app, &sources)?;
+        update_sources(app, |sources| {
+            for (id, token_id) in migrated {
+                if let Some(source) = sources
+                    .iter_mut()
+                    .find(|source| source.id == id && source.token_id.trim().is_empty())
+                {
+                    source.token_id = token_id;
+                    source.has_token = true;
+                }
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }

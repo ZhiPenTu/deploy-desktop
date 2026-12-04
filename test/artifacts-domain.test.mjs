@@ -4,6 +4,8 @@ import {
   artifactSizeText,
   artifactTimeText,
   isBundleDirInUse,
+  isDownloaded,
+  localPath,
   localStatusText,
   releaseKey,
   shortPath,
@@ -38,10 +40,20 @@ test('releaseKey 在同版本不同构建之间保持唯一', () => {
   assert.equal(releaseKey({}), '0--');
 });
 
-test('localStatusText 只依据本地目录判断下载状态', () => {
+test('localStatusText 依据解压目录或下载保留的原包判断下载状态', () => {
   assert.equal(localStatusText({ localDir: '/opt/bundle' }), '已下载');
+  assert.equal(localStatusText({ localArchive: '/opt/bundle.tgz' }), '已下载');
   assert.equal(localStatusText({ localDir: '' }), '未下载');
+  assert.equal(localStatusText({ localDir: '  ', localArchive: '' }), '未下载');
   assert.equal(localStatusText(undefined), '未下载');
+});
+
+test('localPath 优先解压目录，其次下载保留的原包', () => {
+  assert.equal(localPath({ localDir: '/opt/bundle', localArchive: '/opt/bundle.tgz' }), '/opt/bundle');
+  assert.equal(localPath({ localDir: '', localArchive: '/opt/bundle.tgz' }), '/opt/bundle.tgz');
+  assert.equal(localPath({}), '');
+  assert.equal(isDownloaded({ localArchive: '/opt/bundle.tgz' }), true);
+  assert.equal(isDownloaded({}), false);
 });
 
 test('shortPath 只压缩超过两级的目录', () => {

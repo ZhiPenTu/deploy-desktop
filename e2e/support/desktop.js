@@ -33,7 +33,9 @@ export async function useDesktopBackend(
     usbLocalBundles = [],
     usbExportResult = null,
     usbVerification = { valid: true, message: '校验通过' },
-    usbImageImport = null
+    usbImageImport = null,
+    artifactDownload = null,
+    openedBundle = null
   } = {}
 ) {
   await page.addInitScript(({
@@ -65,7 +67,9 @@ export async function useDesktopBackend(
     initialUsbLocalBundles,
     initialUsbExportResult,
     initialUsbVerification,
-    initialUsbImageImport
+    initialUsbImageImport,
+    initialArtifactDownload,
+    initialOpenedBundle
   }) => {
     const state = {
       hosts: structuredClone(initialHosts),
@@ -97,6 +101,8 @@ export async function useDesktopBackend(
       usbExportResult: structuredClone(initialUsbExportResult),
       usbVerification: structuredClone(initialUsbVerification),
       usbImageImport: structuredClone(initialUsbImageImport),
+      artifactDownload: structuredClone(initialArtifactDownload),
+      openedBundle: structuredClone(initialOpenedBundle),
       activeHostId: ''
     };
     const callbacks = new Map();
@@ -257,6 +263,28 @@ export async function useDesktopBackend(
             return structuredClone(state.remoteEnv);
           case 'list_artifact_sources':
             return state.sources.map((item) => ({ ...item }));
+          case 'download_artifact':
+            if (!state.artifactDownload) throw '当前操作暂不可用，请在桌面应用中重试。';
+            {
+              const result = structuredClone(state.artifactDownload);
+              // 下载只保留原包：列表与制品源状态按原包标记已下载，不产生解压目录。
+              const release = state.releases.find((item) => item.version === result.version);
+              if (release) {
+                release.localArchive = result.archive;
+                release.localDir = '';
+              }
+              const source = state.sources.find((item) => item.id === args.id);
+              if (source) {
+                source.lastVersion = result.version;
+                source.lastBundleDir = '';
+                source.lastBundleArchive = result.archive;
+              }
+              return result;
+            }
+          case 'open_artifact_bundle':
+          case 'open_artifact_bundle_version':
+            if (!state.openedBundle) throw '当前操作暂不可用，请在桌面应用中重试。';
+            return structuredClone(state.openedBundle);
           case 'save_artifact_source': {
             const saved = {
               ...args.source,
@@ -372,7 +400,9 @@ export async function useDesktopBackend(
     initialUsbLocalBundles: usbLocalBundles,
     initialUsbExportResult: usbExportResult,
     initialUsbVerification: usbVerification,
-    initialUsbImageImport: usbImageImport
+    initialUsbImageImport: usbImageImport,
+    initialArtifactDownload: artifactDownload,
+    initialOpenedBundle: openedBundle
   });
 }
 

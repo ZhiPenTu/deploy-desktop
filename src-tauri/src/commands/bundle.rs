@@ -15,6 +15,8 @@ pub const API_VERSION: &str = "deploy.desktop/bundle/v2";
 pub const KIND: &str = "DeploymentBundle";
 pub const IMAGE_COMPONENT: &str = "image";
 const IGNORED_FILE: &str = ".DS_Store";
+/// 流式读取包内 `bundle.json` 时的上限，只为元数据展示服务。
+const MAX_ARCHIVE_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -969,6 +971,78 @@ impl Bundle {
         }
         Ok(())
     }
+}
+
+/// 只读压缩包根目录的 `bundle.json` 元数据，不解压落盘。
+///
+/// 下载完成后的状态展示与 USB 中转列表只需要名称、版本与提交信息，
+/// 这里流式读到 `bundle.json` 就停止，避免为读元数据把整包写进磁盘。
+pub fn archive_metadata(archive: &Path) -> Option<BundleMetadata> {
+    let file = fs::File::open(archive).ok()?;
+    let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
+    for entry in tar.entries().ok()? {
+        let mut entry = entry.ok()?;
+        let kind = entry.header().entry_type();
+        if !kind.is_file() && !kind.is_contiguous() {
+            continue;
+        }
+        let path_bytes = entry.path_bytes();
+        let parts = path_bytes
+            .split(|byte| *byte == b'/')
+            .filter(|part| !part.is_empty() && *part != b".");
+        if path_bytes.starts_with(b"/") || !parts.eq([b"bundle.json".as_slice()]) {
+            continue;
+        }
+        let mut content = String::new();
+        entry
+            .by_ref()
+            .take(MAX_ARCHIVE_METADATA_BYTES + 1)
+            .read_to_string(&mut content)
+            .ok()?;
+        if content.len() as u64 > MAX_ARCHIVE_METADATA_BYTES {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+        let metadata: BundleMetadata = serde_json::from_value(value.get("metadata")?.clone()).ok()?;
+        return (!metadata.product.trim().is_empty()).then_some(metadata);
+    }
+    None
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ArchiveIndex {
+    pub metadata: BundleMetadata,
+    pub sha256: String,
+    #[serde(default)]
+    pub source_key: String,
+}
+
+pub(crate) fn read_archive_index(archive: &Path) -> Option<ArchiveIndex> {
+    let content = fs::read_to_string(archive.with_extension("meta.json")).ok()?;
+    let index = serde_json::from_str::<ArchiveIndex>(&content)
+        .and_then(|index| {
+            if is_sha256(&index.sha256) {
+                Ok(index)
+            } else {
+                Err(serde::de::Error::custom("invalid archive SHA-256"))
+            }
+        })
+        .or_else(|_| {
+            serde_json::from_str::<BundleMetadata>(&content).map(|metadata| ArchiveIndex {
+                metadata,
+                sha256: String::new(),
+                source_key: String::new(),
+            })
+        })
+        .ok()?;
+    let metadata = &index.metadata;
+    (!metadata.product.trim().is_empty() && !metadata.version.trim().is_empty()).then_some(index)
+}
+
+pub fn cached_archive_metadata(archive: &Path) -> Option<BundleMetadata> {
+    read_archive_index(archive)
+        .map(|index| index.metadata)
+        .or_else(|| archive_metadata(archive))
 }
 
 fn collect_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, u64>) -> Result<(), String> {

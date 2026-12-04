@@ -2,10 +2,10 @@
 //!
 //! 命令层只做参数校验和调用编排；同目录子模块分工如下：
 //! `store` 管配置与凭据，`yunxiao` 管云端字段映射，`cache` 管本机版本缓存，
-//! `download` 管下载、解包与清理。命令名、参数与返回结构保持不变。
+//! `download` 管下载、解包与清理。
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use tauri::{ipc::Channel, AppHandle};
@@ -39,6 +39,7 @@ pub fn list_artifact_sources(app: AppHandle) -> Result<Vec<ArtifactSource>, Stri
     let mut sources = load_sources(&app)?;
     for source in sources.iter_mut() {
         source.has_token = source_token(&dir, source)?.is_some();
+        attach_source_cache(&dir, source);
     }
     Ok(sources)
 }
@@ -178,20 +179,13 @@ pub fn save_artifact_source(
         validate_artifact_version(&source.version)?;
     }
 
-    let id = if source.id.trim().is_empty() {
+    let is_new = source.id.trim().is_empty();
+    let id = if is_new {
         format!("src-{:x}", now_millis())
     } else {
         source.id.trim().to_string()
     };
-
-    let mut sources = load_sources(&app)?;
-    let existing = sources.iter().position(|item| item.id == id);
-    let last_version = existing
-        .map(|idx| sources[idx].last_version.clone())
-        .unwrap_or_default();
-    let last_bundle_dir = existing
-        .map(|idx| sources[idx].last_bundle_dir.clone())
-        .unwrap_or_default();
+    validate_source_id(&id)?;
 
     let token_id = if kind == "yunxiaoFlow" {
         source.token_id.trim().to_string()
@@ -228,26 +222,43 @@ pub fn save_artifact_source(
         download_url: source.download_url.trim().to_string(),
         token_id,
         has_token: false,
-        last_version,
-        last_bundle_dir,
+        ..Default::default()
     };
     record.has_token = source_token(&dir, &record)?.is_some();
 
-    match existing {
-        Some(idx) => sources[idx] = record.clone(),
-        None => sources.push(record.clone()),
-    }
-    store_sources(&app, &sources)?;
-
+    update_sources(&app, |sources| {
+        if is_new {
+            if sources.iter().any(|item| item.id == id) {
+                return Err("另一个制品源正在创建，请重试".to_string());
+            }
+            sources.push(record.clone());
+        } else {
+            let existing = sources
+                .iter_mut()
+                .find(|item| item.id == id)
+                .ok_or_else(|| "制品源已不存在，请刷新后重试".to_string())?;
+            record.cache_scope_changed = existing.cache_scope_changed;
+            if archive_source_key(&record) == archive_source_key(existing) {
+                record.last_version.clone_from(&existing.last_version);
+                record.last_bundle_dir.clone_from(&existing.last_bundle_dir);
+            } else {
+                record.cache_scope_changed = true;
+            }
+            *existing = record.clone();
+        }
+        Ok(())
+    })?;
+    attach_source_cache(&dir, &mut record);
     Ok(record)
 }
 
 #[tauri::command]
 pub fn delete_artifact_source(app: AppHandle, id: String) -> Result<(), String> {
     let dir = config_dir(&app)?;
-    let mut sources = load_sources(&app)?;
-    sources.retain(|item| item.id != id);
-    store_sources(&app, &sources)?;
+    update_sources(&app, |sources| {
+        sources.retain(|item| item.id != id);
+        Ok(())
+    })?;
     secret_delete(&dir, &id)?;
     remove_release_cache(&dir, &id);
     Ok(())
@@ -302,7 +313,7 @@ pub async fn download_artifact(
     id: String,
     release: ArtifactRelease,
     on_event: Channel<DownloadProgress>,
-) -> Result<ArtifactBundle, String> {
+) -> Result<ArtifactDownload, String> {
     crate::commands::blocking::run(move || download_artifact_blocking(app, id, release, on_event))
         .await
 }
@@ -333,87 +344,52 @@ pub async fn delete_local_bundle(app: AppHandle, id: String) -> Result<LocalBund
 }
 
 #[tauri::command]
-pub fn open_artifact_bundle(app: AppHandle, id: String) -> Result<ArtifactBundle, String> {
-    let sources = load_sources(&app)?;
-    let source = sources
-        .iter()
-        .find(|item| item.id == id)
-        .ok_or_else(|| "制品源不存在".to_string())?;
-    if source.last_bundle_dir.trim().is_empty() {
-        return Err("该制品源还没有下载过交付包".to_string());
-    }
-    let dir = PathBuf::from(source.last_bundle_dir.trim());
-    if !dir.is_dir() {
-        return Err(format!("本地交付包目录不存在：{}", dir.display()));
-    }
-
-    let (version, commit) = validate_layout(&dir)?;
-
-    Ok(ArtifactBundle {
-        dir: dir.to_string_lossy().to_string(),
-        version,
-        commit,
-        md5: String::new(),
-        size_bytes: 0,
-        files: payload_file_count(&dir),
-    })
+pub async fn open_artifact_bundle(app: AppHandle, id: String) -> Result<ArtifactBundle, String> {
+    crate::commands::blocking::run(move || open_cached_bundle(app, &id, None)).await
 }
 
 #[tauri::command]
-pub fn open_artifact_bundle_version(
+pub async fn open_artifact_bundle_version(
     app: AppHandle,
     id: String,
     version: String,
 ) -> Result<ArtifactBundle, String> {
-    let id = id.trim().to_string();
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+    crate::commands::blocking::run(move || open_cached_bundle(app, &id, Some(&version))).await
+}
+
+fn open_cached_bundle(app: AppHandle, id: &str, version: Option<&str>) -> Result<ArtifactBundle, String> {
+    let id = id.trim();
+    validate_source_id(id)?;
+    let _guard = BUNDLE_CACHE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let config_root = config_dir(&app)?;
+    let source = load_sources(&app)?
+        .into_iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| "制品源不存在".to_string())?;
+    let local_version = match version {
+        Some(version) => version.to_string(),
+        None => {
+            let mut local = source.clone();
+            attach_source_cache(&config_root, &mut local);
+            local.last_version
+        }
+    };
+    let version = validate_artifact_version(&local_version)?;
+    let bundle = prepare_cached_bundle(&config_root, &source, version)?;
+    update_sources(&app, |sources| {
+        let current = current_source(sources, &source)?;
+        current.last_version.clone_from(&bundle.version);
+        current.last_bundle_dir.clone_from(&bundle.dir);
+        Ok(())
+    })?;
+    Ok(bundle)
+}
+
+fn validate_source_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") || id == "." || id.contains(':') {
         return Err("非法的制品源标识".to_string());
     }
-
-    let config_root = config_dir(&app)?;
-    let mut sources = load_sources(&app)?;
-    let index = sources
-        .iter()
-        .position(|item| item.id == id)
-        .ok_or_else(|| "制品源不存在".to_string())?;
-    let source = sources[index].clone();
-
-    let version = validate_artifact_version(&version)?;
-    let mut dir = config_root
-        .join("bundles")
-        .join(&id)
-        .join(safe_version_key(version));
-    if !dir.is_dir()
-        && !source.last_bundle_dir.trim().is_empty()
-        && source.last_version.trim() == version
-    {
-        dir = PathBuf::from(source.last_bundle_dir.trim());
-    }
-    if !dir.is_dir() {
-        return Err(format!("版本 {version} 尚未下载到本机"));
-    }
-
-    let (bundle_version, commit) = validate_layout(&dir)?;
-    if bundle_version != version {
-        log::error!(
-            target: "artifact",
-            "本地交付包版本不一致：目录={} 期望={version} 实际={bundle_version}",
-            dir.display()
-        );
-        return Err("本地交付包版本与所选版本不一致，请重新下载该版本".to_string());
-    }
-    sources[index].last_version = bundle_version.clone();
-    sources[index].last_bundle_dir = dir.to_string_lossy().to_string();
-    store_sources(&app, &sources)?;
-
-    Ok(ArtifactBundle {
-        dir: dir.to_string_lossy().to_string(),
-        version: bundle_version,
-        commit,
-        md5: String::new(),
-        size_bytes: 0,
-        files: payload_file_count(&dir),
-    })
+    Ok(())
 }
 
 #[tauri::command]
@@ -454,6 +430,7 @@ pub(crate) fn open_external_url_blocking(url: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use serde_json::{json, Value};
 
     /// 按目录实际内容生成 v2 bundle.json，避免测试手写文件摘要。
@@ -818,6 +795,150 @@ mod tests {
         assert!(!cached.join("previous.txt").exists());
         assert_eq!(cached_bundle_dir(&root, &item, &release), Some(cached));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn downloaded_archive_is_extracted_only_when_it_is_used() {
+        let root = cache_root("lazy-extract");
+        let fixture = root.join("fixture");
+        fs::create_dir_all(fixture.join("app/frontend-dist")).unwrap();
+        fs::create_dir_all(fixture.join("deploy")).unwrap();
+        fs::write(fixture.join("app/server.jar"), "jar").unwrap();
+        fs::write(fixture.join("app/frontend-dist/index.html"), "html").unwrap();
+        fs::write(fixture.join("deploy/docker-compose.yml"), "services: {}").unwrap();
+        write_v2_bundle(&fixture, "8-a1b2c3d");
+
+        let archive = root.join("bundles/src-lazy/8-a1b2c3d.tgz");
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let incoming = root.join("incoming.tgz");
+        let source = ArtifactSource {
+            id: "src-lazy".to_string(),
+            kind: "url".to_string(),
+            version: "8-a1b2c3d".to_string(),
+            download_url: "https://example.com/original.tgz".to_string(),
+            ..cache_source()
+        };
+        assert!(Command::new("tar")
+            .arg("-czf")
+            .arg(&incoming)
+            .arg("-C")
+            .arg(&fixture)
+            .args(["app", "deploy", "bundle.json"])
+            .status()
+            .unwrap()
+            .success());
+
+        let original = fs::read(&incoming).unwrap();
+        let index = index_downloaded_archive(&incoming, &source, "8-a1b2c3d").unwrap();
+        fs::copy(&incoming, &archive).unwrap();
+        fs::write(
+            archive.with_extension("meta.json"),
+            serde_json::to_string(&index.metadata).unwrap(),
+        )
+        .unwrap();
+        let mut changed_pipeline = ArtifactSource {
+            kind: "yunxiaoFlow".to_string(),
+            cache_scope_changed: true,
+            ..source.clone()
+        };
+        let legacy_dir = root.join("bundles/src-lazy/8-a1b2c3d");
+        install_artifact_archive(&archive, &legacy_dir, "8-a1b2c3d").unwrap();
+        assert!(prepare_cached_bundle(&root, &changed_pipeline, "8-a1b2c3d").is_err());
+        attach_source_cache(&root, &mut changed_pipeline);
+        assert!(!changed_pipeline.local_cache_dir.is_empty());
+        assert!(changed_pipeline.last_bundle_archive.is_empty());
+        fs::remove_dir_all(legacy_dir).unwrap();
+        save_downloaded_archive(&incoming, &archive, &index).unwrap();
+        assert_eq!(fs::read(&archive).unwrap(), original);
+        assert!(!archive.parent().unwrap().join(".prepared").exists());
+        let metadata = crate::commands::bundle::archive_metadata(&archive).unwrap();
+        assert_eq!(metadata.version, "8-a1b2c3d");
+        assert!(!root.join("bundles/src-lazy/8-a1b2c3d").exists());
+        let release = ArtifactRelease {
+            version: "8-a1b2c3d".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cached_bundle_archive(&root, &source, &release),
+            Some(archive.clone())
+        );
+        assert!(cached_bundle_dir(&root, &source, &release).is_none());
+        let mut edited = source.clone();
+        edited.download_url = "https://example.com/replacement.tgz".to_string();
+        let page = cached_release_page(&root, &edited);
+        assert_eq!(page.items.len(), 1);
+        assert!(page.items[0].local_archive.is_empty());
+        assert!(prepare_cached_bundle(&root, &edited, "8-a1b2c3d").is_err());
+
+        // 使用时才解压并完整校验，原包本身保持不动。
+        let bundle = prepare_cached_bundle(&root, &source, "8-a1b2c3d").unwrap();
+        assert_eq!(bundle.version, "8-a1b2c3d");
+        let dir = PathBuf::from(&bundle.dir);
+        assert!(dir.join("bundle.json").is_file());
+        assert!(dir.join("app/server.jar").is_file());
+        assert!(archive.is_file());
+        let mut other_version = source.clone();
+        other_version.last_version = "9-ffffffff".to_string();
+        assert_eq!(
+            cached_bundle_dir(&root, &other_version, &release),
+            Some(dir.clone())
+        );
+
+        // 已解压目录下次直接复用，不再重新解压。
+        fs::write(&incoming, &original).unwrap();
+        save_downloaded_archive(&incoming, &archive, &index).unwrap();
+        assert_eq!(cached_bundle_dir(&root, &source, &release), Some(dir.clone()));
+        let again = prepare_cached_bundle(&root, &source, "8-a1b2c3d").unwrap();
+        assert_eq!(again.dir, bundle.dir);
+
+        fs::write(fixture.join("app/server.jar"), "new jar").unwrap();
+        write_v2_bundle(&fixture, "8-a1b2c3d");
+        assert!(Command::new("tar")
+            .arg("-czf")
+            .arg(&incoming)
+            .arg("-C")
+            .arg(&fixture)
+            .args(["app", "deploy", "bundle.json"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(index_downloaded_archive(&incoming, &source, "9-ffffffff").is_err());
+        assert_eq!(fs::read(&archive).unwrap(), original);
+        let replacement_index = index_downloaded_archive(&incoming, &source, "8-a1b2c3d").unwrap();
+        save_downloaded_archive(&incoming, &archive, &replacement_index).unwrap();
+        assert!(cached_bundle_dir(&root, &source, &release).is_none());
+        assert_eq!(fs::read_to_string(dir.join("app/server.jar")).unwrap(), "jar");
+        let replacement = prepare_cached_bundle(&root, &source, "8-a1b2c3d").unwrap();
+        assert_ne!(replacement.dir, bundle.dir);
+        assert_eq!(
+            cached_bundle_dir(&root, &other_version, &release),
+            Some(PathBuf::from(&replacement.dir))
+        );
+        assert_eq!(fs::read_to_string(Path::new(&replacement.dir).join("app/server.jar")).unwrap(), "new jar");
+
+        // 原包被清理后仍可用已解压目录；既无原包也无目录时明确报错。
+        fs::remove_file(&archive).unwrap();
+        assert_eq!(
+            cached_bundle_dir(&root, &other_version, &release),
+            Some(PathBuf::from(&replacement.dir))
+        );
+        assert!(cached_bundle_dir(&root, &edited, &release).is_none());
+        fs::remove_file(archive.with_extension("meta.json")).unwrap();
+        let mut bound = source.clone();
+        bound.last_version = "manual".to_string();
+        bound.last_bundle_dir = bundle.dir.clone();
+        attach_source_cache(&root, &mut bound);
+        assert_eq!(bound.last_version, "8-a1b2c3d");
+        assert_eq!(bound.last_bundle_dir, bundle.dir);
+        assert_eq!(
+            prepare_cached_bundle(&root, &bound, "8-a1b2c3d")
+                .unwrap()
+                .dir,
+            bundle.dir
+        );
+        assert!(prepare_cached_bundle(&root, &source, "9-ffffffff").is_err());
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1259,6 +1380,33 @@ mod tests {
             .items
             .iter()
             .all(|item| item.version != "7"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cached_release_page_marks_downloaded_archive_without_extraction() {
+        let root = cache_root("archive-only");
+        let source = cache_source();
+        let archive = root.join("bundles").join(&source.id).join("9.tgz");
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        fs::write(&archive, b"archive-bytes").unwrap();
+        fs::write(
+            archive.with_extension("meta.json"),
+            r#"{"product":"demo","version":"9","commit":"abcdef0123","commitShort":"abcdef0","branch":"main","builtAt":"2026-10-19T00:00:00Z"}"#,
+        )
+        .unwrap();
+
+        let cached = cached_release_page(&root, &source);
+        assert_eq!(cached.items.len(), 1);
+        assert_eq!(cached.items[0].version, "9");
+        assert_eq!(cached.items[0].local_archive, archive.to_string_lossy());
+        assert!(cached.items[0].local_dir.is_empty());
+        assert_eq!(cached.items[0].commit_short, "abcdef0");
+        assert_eq!(
+            cached.items[0].size_bytes,
+            fs::metadata(&archive).unwrap().len()
+        );
 
         let _ = fs::remove_dir_all(root);
     }

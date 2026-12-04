@@ -1582,3 +1582,100 @@ for (const scenario of [
     }
   });
 }
+
+test('从制品中心选定的原包在部署向导解压步骤才解压并校验', async ({ page }) => {
+  const problems = [];
+  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
+
+  await useDesktopBackend(page, {
+    hosts: [localHost],
+    projects: [localProject],
+    activeProjectId: localProject.id,
+    localEnv,
+    artifactSources: [
+      {
+        id: 'src-1',
+        name: '生产交付流水线',
+        type: 'yunxiaoFlow',
+        orgId: 'org-1',
+        pipelineId: 1001,
+        artifactName: 'deploy-bundle',
+        lastVersion: 'v1.4.0',
+        lastBundleDir: '',
+        lastBundleArchive: '/bundles/src-1/v1.4.0.tgz'
+      }
+    ],
+    artifactReleases: [{
+      version: 'v1.4.0',
+      localArchive: '/bundles/src-1/v1.4.0.tgz'
+    }],
+    openedBundle: demoPreparedBundle,
+    preparedBundle: demoPreparedBundle
+  });
+
+  await page.goto('/');
+  await page.locator('.nav-menu .nav-item', { hasText: '制品中心' }).click();
+  await page.locator('.source-card').getByRole('button', { name: '查看制品' }).click();
+  await page.locator('.versions-card').getByRole('button', { name: '详情', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '部署', exact: true }).click();
+  await page.getByRole('button', { name: '下一步：检测环境' }).click();
+  await page.getByRole('button', { name: '下一步：选择制品' }).click();
+
+  await expect(page.getByRole('button', { name: /使用已下载包/ })).toBeEnabled();
+  await expect(page.locator('.selection-summary')).toContainText('已选择：生产交付流水线（v1.4.0）');
+  await expect(page.locator('.selection-summary')).toContainText('/bundles/src-1/v1.4.0.tgz');
+  await expect(page.locator('.selection-summary')).toContainText('解压并校验');
+
+  await page.getByRole('button', { name: '下一步：解压制品' }).click();
+  const commandsBefore = await page.evaluate(() => window.__deployTestCalls.map((item) => item.command));
+  expect(commandsBefore).not.toContain('open_artifact_bundle_version');
+  await page.getByRole('button', { name: '解压并校验' }).click();
+  await expect(page.locator('.prepare-panel .el-alert')).toContainText('交付包已准备就绪');
+
+  const calls = await page.evaluate(() => window.__deployTestCalls);
+  expect(calls.filter(({ command }) => command === 'open_artifact_bundle_version')).toEqual([
+    { command: 'open_artifact_bundle_version', args: { id: 'src-1', version: 'v1.4.0' } }
+  ]);
+  expect(calls.map(({ command }) => command)).not.toContain('download_artifact');
+
+  expect(problems).toEqual([]);
+});
+
+test('向导下载成功后解压失败时复用原包', async ({ page }) => {
+  const version = 'v1.4.0';
+  await useDesktopBackend(page, {
+    hosts: [localHost],
+    projects: [localProject],
+    activeProjectId: localProject.id,
+    localEnv,
+    artifactSources: [{ id: 'src-1', name: '生产交付流水线', type: 'yunxiaoFlow' }],
+    artifactReleases: [{ version, downloadUrl: 'https://example.aliyuncs.com/bundle.tgz' }],
+    artifactDownload: { version, archive: `/bundles/src-1/${version}.tgz` },
+    openedBundle: demoPreparedBundle
+  });
+  await page.goto('/');
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    let firstAttempt = true;
+    window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+      if (command === 'open_artifact_bundle_version' && firstAttempt) {
+        firstAttempt = false;
+        throw '本机磁盘空间不足';
+      }
+      return invoke(command, args, options);
+    };
+  });
+  await page.locator('.nav-menu .nav-item', { hasText: '部署向导' }).click();
+  await page.getByRole('button', { name: '下一步：检测环境' }).click();
+  await page.getByRole('button', { name: '下一步：选择制品' }).click();
+  await page.getByRole('button', { name: '选择版本', exact: true }).click();
+  await page.getByRole('button', { name: '下载此版本' }).click();
+  await page.getByRole('button', { name: '下一步：解压制品' }).click();
+  await page.getByRole('button', { name: '下载、解压并校验', exact: true }).click();
+  await expect(page.getByText(/本机磁盘空间不足/)).toBeVisible();
+  await page.getByRole('button', { name: '解压并校验', exact: true }).click();
+  await expect(page.locator('.prepare-panel .el-alert')).toContainText('交付包已准备就绪');
+  const calls = await page.evaluate(() => window.__deployTestCalls);
+  expect(calls.filter(({ command }) => command === 'download_artifact')).toHaveLength(1);
+  expect(calls.filter(({ command }) => command === 'open_artifact_bundle_version')).toHaveLength(1);
+});

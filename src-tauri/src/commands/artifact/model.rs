@@ -18,6 +18,11 @@ pub struct ArtifactSource {
     pub has_token: bool,
     pub last_version: String,
     pub last_bundle_dir: String,
+    pub cache_scope_changed: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "String::is_empty")]
+    pub last_bundle_archive: String,
+    #[serde(skip_deserializing, skip_serializing_if = "String::is_empty")]
+    pub local_cache_dir: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -88,6 +93,8 @@ pub struct ArtifactRelease {
     pub md5: String,
     pub download_url: String,
     pub local_dir: String,
+    /// 下载时保留的原始压缩包；解压目录不存在时以它为准。
+    pub local_archive: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +123,14 @@ pub struct ArtifactBundle {
     pub md5: String,
     pub size_bytes: u64,
     pub files: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactDownload {
+    pub archive: String,
+    pub version: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]

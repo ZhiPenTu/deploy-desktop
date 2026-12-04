@@ -263,17 +263,16 @@ pub fn invalidate_bundle_cache() {
 
 /// 本地交付包被删除后，清空仍指向该目录的项目绑定。
 pub fn clear_bundle_dir(root: &Path) {
-    let target = root.to_string_lossy().trim_end_matches('/').to_string();
     if snapshot()
         .projects
         .iter()
-        .all(|project| !points_into(project, &target))
+        .all(|project| !points_into(project, root))
     {
         return;
     }
     let result = mutate_store(|current| {
         for project in current.projects.iter_mut() {
-            if points_into(project, &target) {
+            if points_into(project, root) {
                 project.last_bundle_dir.clear();
                 project.last_version.clear();
             }
@@ -285,9 +284,8 @@ pub fn clear_bundle_dir(root: &Path) {
     }
 }
 
-fn points_into(project: &Project, target: &str) -> bool {
-    let dir = project.last_bundle_dir.trim().trim_end_matches('/');
-    !dir.is_empty() && (dir == target || dir.starts_with(&format!("{target}/")))
+fn points_into(project: &Project, root: &Path) -> bool {
+    crate::core::path_guard::path_is_within(root, Path::new(project.last_bundle_dir.trim()))
 }
 
 fn summarize(descriptor: &BundleDescriptor) -> BundleSummary {

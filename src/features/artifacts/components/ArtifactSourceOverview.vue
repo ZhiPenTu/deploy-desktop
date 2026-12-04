@@ -24,7 +24,7 @@
         <el-option v-for="item in sources" :key="item.id" :label="item.name" :value="item.id" />
       </el-select>
       <el-button
-        v-if="source.lastBundleDir"
+        v-if="source.localCacheDir || source.lastBundleDir || source.lastBundleArchive"
         type="warning"
         plain
         :loading="removing"
