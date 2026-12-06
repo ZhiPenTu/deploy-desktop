@@ -1472,7 +1472,9 @@ mod tests {
         assert_eq!(entry.version, "1.2.3");
         assert_eq!(entry.label, "演示产品");
 
-        let archive = root.join(&entry.file);
+        // `entry.file` 使用清单内的正斜杠相对路径；与生产解析保持一致，
+        // 转成当前平台的原生分隔符后再比对校验结果。
+        let archive = root.join(safe_relative(&entry.file).unwrap());
         assert!(archive.is_file());
         assert_eq!(
             fs::read(&source_archive).unwrap(),
