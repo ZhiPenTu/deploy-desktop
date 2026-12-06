@@ -65,7 +65,8 @@ function normalizeSource(source) {
     tokenId: String(source.tokenId || ''),
     hasToken: Boolean(source.hasToken),
     lastVersion: String(source.lastVersion || ''),
-    lastBundleDir: String(source.lastBundleDir || '')
+    lastBundleDir: String(source.lastBundleDir || ''),
+    cacheScopeChanged: Boolean(source.cacheScopeChanged)
   };
 }
 

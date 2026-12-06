@@ -25,9 +25,17 @@ export async function useDesktopBackend(
     bundlePlan = null,
     bundleConfig = null,
     deploymentReview = null,
+    deploymentTransaction = null,
     containers = [],
     bundle = null,
-    remoteImageBundle = null
+    remoteImageBundle = null,
+    usbMedia = null,
+    usbLocalBundles = [],
+    usbExportResult = null,
+    usbVerification = { valid: true, message: '校验通过' },
+    usbImageImport = null,
+    artifactDownload = null,
+    openedBundle = null
   } = {}
 ) {
   await page.addInitScript(({
@@ -51,9 +59,17 @@ export async function useDesktopBackend(
     initialBundlePlan,
     initialBundleConfig,
     initialDeploymentReview,
+    initialDeploymentTransaction,
     initialContainers,
     initialBundle,
-    initialRemoteImageBundle
+    initialRemoteImageBundle,
+    initialUsbMedia,
+    initialUsbLocalBundles,
+    initialUsbExportResult,
+    initialUsbVerification,
+    initialUsbImageImport,
+    initialArtifactDownload,
+    initialOpenedBundle
   }) => {
     const state = {
       hosts: structuredClone(initialHosts),
@@ -76,9 +92,17 @@ export async function useDesktopBackend(
       bundlePlan: structuredClone(initialBundlePlan),
       bundleConfig: structuredClone(initialBundleConfig),
       deploymentReview: structuredClone(initialDeploymentReview),
+      deploymentTransaction: structuredClone(initialDeploymentTransaction),
       containers: structuredClone(initialContainers),
       boundBundle: structuredClone(initialBundle),
       remoteImageBundle: structuredClone(initialRemoteImageBundle),
+      usbMedia: structuredClone(initialUsbMedia),
+      usbLocalBundles: structuredClone(initialUsbLocalBundles),
+      usbExportResult: structuredClone(initialUsbExportResult),
+      usbVerification: structuredClone(initialUsbVerification),
+      usbImageImport: structuredClone(initialUsbImageImport),
+      artifactDownload: structuredClone(initialArtifactDownload),
+      openedBundle: structuredClone(initialOpenedBundle),
       activeHostId: ''
     };
     const callbacks = new Map();
@@ -192,6 +216,39 @@ export async function useDesktopBackend(
           case 'inspect_deployment_review':
             if (!state.deploymentReview) throw '当前操作暂不可用，请在桌面应用中重试。';
             return structuredClone(state.deploymentReview);
+          case 'inspect_deployment_transaction':
+            return { transaction: state.deploymentTransaction ? structuredClone(state.deploymentTransaction) : null };
+          case 'deploy_local_version':
+          case 'deploy_remote_version':
+            return {
+              success: true,
+              recovered: false,
+              recoveryFailed: false,
+              stage: 'committed',
+              version: state.preparedBundle?.version || '',
+              previousVersion: '',
+              transactionId: 'test-transaction',
+              snapshotDir: '/srv/deploy-demo/.deploy-desktop/transactions/test-transaction',
+              error: null,
+              output: args.dryRun ? '预检通过：未停止服务，也未修改目标。' : '完整版本部署成功',
+              durationSecs: 1,
+              status: null
+            };
+          case 'recover_deployment_transaction':
+            return {
+              success: false,
+              recovered: true,
+              recoveryFailed: false,
+              stage: 'recovered',
+              version: 'v1.4.0',
+              previousVersion: 'v1.3.0',
+              transactionId: 'test-transaction',
+              snapshotDir: '/srv/deploy-demo/.deploy-desktop/transactions/test-transaction',
+              error: '新版本启动失败',
+              output: '已恢复上一版本',
+              durationSecs: 1,
+              status: null
+            };
           case 'inspect_bundle_plan':
             if (!state.bundlePlan) throw '当前操作暂不可用，请在桌面应用中重试。';
             return structuredClone(state.bundlePlan);
@@ -206,6 +263,28 @@ export async function useDesktopBackend(
             return structuredClone(state.remoteEnv);
           case 'list_artifact_sources':
             return state.sources.map((item) => ({ ...item }));
+          case 'download_artifact':
+            if (!state.artifactDownload) throw '当前操作暂不可用，请在桌面应用中重试。';
+            {
+              const result = structuredClone(state.artifactDownload);
+              // 下载只保留原包：列表与制品源状态按原包标记已下载，不产生解压目录。
+              const release = state.releases.find((item) => item.version === result.version);
+              if (release) {
+                release.localArchive = result.archive;
+                release.localDir = '';
+              }
+              const source = state.sources.find((item) => item.id === args.id);
+              if (source) {
+                source.lastVersion = result.version;
+                source.lastBundleDir = '';
+                source.lastBundleArchive = result.archive;
+              }
+              return result;
+            }
+          case 'open_artifact_bundle':
+          case 'open_artifact_bundle_version':
+            if (!state.openedBundle) throw '当前操作暂不可用，请在桌面应用中重试。';
+            return structuredClone(state.openedBundle);
           case 'save_artifact_source': {
             const saved = {
               ...args.source,
@@ -262,6 +341,27 @@ export async function useDesktopBackend(
               totalBytes: state.packages.reduce((sum, item) => sum + item.sizeBytes, 0),
               files: state.packages.map((item) => ({ ...item }))
             };
+          case 'scan_usb_media':
+            return state.usbMedia
+              ? structuredClone(state.usbMedia)
+              : {
+                  selectedDir: args.mediaDir,
+                  rootDir: `${args.mediaDir}/部署舱介质`,
+                  exists: false,
+                  writable: true,
+                  entries: [],
+                  totalBytes: 0
+                };
+          case 'list_local_artifact_bundles':
+            return structuredClone(state.usbLocalBundles);
+          case 'export_usb_media':
+            if (!state.usbExportResult) throw '当前操作暂不可用，请在桌面应用中重试。';
+            return structuredClone(state.usbExportResult);
+          case 'verify_usb_entry':
+            return structuredClone(state.usbVerification);
+          case 'import_usb_image':
+            if (!state.usbImageImport) throw '当前操作暂不可用，请在桌面应用中重试。';
+            return structuredClone(state.usbImageImport);
           case 'log_client_event':
             return null;
           case 'register_deployment_image_bindings':
@@ -292,9 +392,17 @@ export async function useDesktopBackend(
     initialBundlePlan: bundlePlan,
     initialBundleConfig: bundleConfig,
     initialDeploymentReview: deploymentReview,
+    initialDeploymentTransaction: deploymentTransaction,
     initialContainers: containers,
     initialBundle: bundle,
-    initialRemoteImageBundle: remoteImageBundle
+    initialRemoteImageBundle: remoteImageBundle,
+    initialUsbMedia: usbMedia,
+    initialUsbLocalBundles: usbLocalBundles,
+    initialUsbExportResult: usbExportResult,
+    initialUsbVerification: usbVerification,
+    initialUsbImageImport: usbImageImport,
+    initialArtifactDownload: artifactDownload,
+    initialOpenedBundle: openedBundle
   });
 }
 

@@ -2,45 +2,20 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
 import { validInstallDir, createDeploymentContext, contextTarget } from '../src/features/deployment/domain/context.js';
-import { deploymentComponents, servicesAreReady, requireSuccessfulResult, missingArtifactIssue } from '../src/features/deployment/domain/components.js';
+import { servicesAreReady, requireSuccessfulResult } from '../src/features/deployment/domain/components.js';
 import { safeText, failureText } from '../src/features/deployment/domain/errors.js';
-import { invokeIncremental } from '../src/features/deployment/services/operations.js';
+import { invokeVersionDeployment } from '../src/features/deployment/services/operations.js';
 
 const input = () => ({
   connection: { remoteHost: 'host.example.com', remotePort: 2222, remoteUser: 'deploy', remoteKey: '/key', installDir: '/srv/app' },
   remote: true, bundle: { dir: '/bundle', version: '1.0.0' },
-  components: ['backend'], backup: true, action: 'incremental', label: 'demo',
-  allowedComponents: ['backend', 'config', 'image']
+  label: 'demo'
 });
 
 afterEach(() => {
   if (globalThis.window) clearMocks();
   delete globalThis.window;
   delete globalThis.isTauri;
-});
-
-test('缺失制品必须由本次选择的组件覆盖，首次部署允许待写入', () => {
-  const plan = {
-    components: [
-      { key: 'api', artifacts: [{ key: 'server' }] },
-      { key: 'web', artifacts: [{ key: 'site' }] }
-    ]
-  };
-  const review = {
-    hasDeployment: true,
-    artifacts: [{ key: 'server', label: '服务程序', status: 'missing' }]
-  };
-  assert.match(missingArtifactIssue(plan, review, ['web']), /服务程序/);
-  assert.equal(missingArtifactIssue(plan, review, ['api']), '');
-  assert.equal(missingArtifactIssue(plan, { ...review, hasDeployment: false }, []), '');
-  assert.equal(missingArtifactIssue(plan, {
-    ...review, artifacts: [{ key: 'server', status: 'incomplete' }]
-  }, ['web']), '');
-  assert.equal(servicesAreReady({
-    ...review,
-    targetChecked: true,
-    services: [{ containerState: 'running', containerHealth: 'healthy' }]
-  }), false);
 });
 
 test('deployment paths reject roots, traversal and control characters on both platforms', () => {
@@ -52,39 +27,20 @@ test('deployment paths reject roots, traversal and control characters on both pl
   assert.equal(validInstallDir('C:\\apps\\demo', true), false);
 });
 
-test('confirmation snapshots detach mutable host and component inputs', () => {
+test('confirmation snapshots detach mutable host and bundle inputs', () => {
   const options = input();
   const context = createDeploymentContext(options);
   options.connection.remoteHost = 'changed.example.com';
-  options.components.push('config');
   options.bundle.dir = '/other';
   assert.equal(context.host, 'host.example.com');
   assert.equal(context.bundleDir, '/bundle');
-  assert.deepEqual(context.components, ['backend']);
-  assert.ok(Object.isFrozen(context) && Object.isFrozen(context.components));
+  assert.ok(Object.isFrozen(context));
   assert.equal(contextTarget(context).host, 'host.example.com');
   assert.equal(contextTarget({ remote: false }), null);
-  for (const patch of [{components:[]}, {components:['unknown']}, {components:['constructor']}, {action:'invalid'}, {bundle:null}]) {
+  for (const patch of [{bundle:null}]) {
     assert.throws(() => createDeploymentContext({...input(), ...patch}));
   }
   assert.throws(() => createDeploymentContext({...input(), connection:{...input().connection,remotePort:0}}), /端口/);
-});
-
-test('component choices come from the bundle descriptor instead of fixed names', () => {
-  const plan = {
-    components: [
-      { key: 'web', label: '站点', artifacts: [], services: ['web'] },
-      { key: 'agent', label: '采集程序', artifacts: [], services: [] },
-      { key: 'web', label: '重复项', artifacts: [], services: [] }
-    ],
-    images: [{ imageRef: 'demo/web@sha256:abc', bundleFile: '' }]
-  };
-  assert.deepEqual(deploymentComponents(plan), ['web', 'agent']);
-  assert.deepEqual(deploymentComponents({ components: [], images: [] }), []);
-  assert.deepEqual(
-    deploymentComponents({ ...plan, images: [{ imageRef: 'demo/web@sha256:abc', bundleFile: 'images/web.tar' }] }),
-    ['web', 'agent', 'image']
-  );
 });
 
 test('a successful command is insufficient without checked and ready containers', () => {
@@ -98,23 +54,24 @@ test('a successful command is insufficient without checked and ready containers'
   assert.throws(() => requireSuccessfulResult(null, '更新失败'), /更新失败/);
 });
 
-test('operation service preserves target and dry-run, rejects failed responses and retains recovery details', async () => {
+test('version deployment preserves target and dry-run, rejects failed preflight and retains recovery details', async () => {
   globalThis.window = {};
   globalThis.isTauri = true;
   const calls=[];
   const result={success:false,error:'更新失败',backup_dir:'/backup',output:'details'};
   mockIPC((command,args)=>{calls.push({command,args});return result;});
   const remote=createDeploymentContext(input());
-  await assert.rejects(invokeIncremental(remote,true),(error)=>error.result===result);
+  await assert.rejects(invokeVersionDeployment(remote,true),(error)=>error.result===result);
   const local=createDeploymentContext({...input(),remote:false});
-  await assert.rejects(invokeIncremental(local,false), /更新失败/);
-  assert.equal(calls[0].command,'update_remote_deployment');
+  const localResult=await invokeVersionDeployment(local,false);
+  assert.equal(localResult.success,false);
+  assert.equal(calls[0].command,'deploy_remote_version');
   assert.equal(calls[0].args.host,remote.host);
   assert.equal(calls[0].args.dryRun,true);
-  assert.equal(calls[1].command,'update_local_deployment');
+  assert.equal(calls[1].command,'deploy_local_version');
   assert.equal(calls[1].args.dryRun,false);
   mockIPC(()=>({success:true,output:'ok'}));
-  assert.equal((await invokeIncremental(remote,true)).success,true);
+  assert.equal((await invokeVersionDeployment(remote,true)).success,true);
 });
 
 test('deployment diagnostics redact credentials and private keys', () => {
@@ -217,6 +174,76 @@ test('mount failures are reported as mount problems instead of permission proble
   );
   assert.match(bare, /本机磁盘目录/);
   assert.doesNotMatch(bare, /目录或文件权限/);
+});
+
+test('compose failures name the actual cause instead of a generic docker hint', () => {
+  const pull = failureText(
+    'Compose 操作失败：当前 Docker Compose 版本不支持本次更新所需的命令参数，请升级 Docker Compose 后重试\n原始输出：unknown flag: --pull',
+    '增量更新',
+    { remote: false }
+  );
+  assert.match(pull, /升级 Docker Compose/);
+  assert.doesNotMatch(pull, /Docker 和 Compose/);
+
+  const mount = failureText(
+    'Compose 操作失败：Docker 未找到要挂载的部署文件，请确认交付包已完整写入部署目录，并确认 Docker 可以访问该磁盘后重试\n原始输出：bind source path does not exist',
+    '增量更新',
+    { remote: false }
+  );
+  assert.match(mount, /未找到要挂载的部署文件/);
+  assert.doesNotMatch(mount, /目录或文件权限/);
+
+  const platform = failureText(
+    'Compose 操作失败：镜像与当前 Docker 平台不匹配，请确认 Docker 使用 Linux 容器，并导入与目标架构一致的镜像',
+    '增量更新',
+    { remote: false }
+  );
+  assert.match(platform, /平台不匹配/);
+
+  const fallback = failureText(
+    'Compose 操作失败：命令未执行成功，请检查部署目录与服务配置后重试\n原始输出：unrecognized daemon error',
+    '增量更新',
+    { remote: false }
+  );
+  assert.match(fallback, /执行详情|运行日志/);
+  assert.doesNotMatch(fallback, /Docker 和 Compose 正常运行/);
+});
+
+test('common docker failures surface the concrete cause', () => {
+  const conflict = failureText(
+    'Compose 操作失败：Error response from daemon: Conflict. The container name "/tt-net-manager-kafka" is already in use by container "abc". You have to remove (or rename) that container to be able to reuse that name.',
+    '预检'
+  );
+  assert.match(conflict, /同名容器/);
+  assert.doesNotMatch(conflict, /Docker 未能完成操作/);
+
+  const port = failureText(
+    'Error response from daemon: Ports are not available: exposing port TCP 0.0.0.0:8080 -> 0.0.0.0:0: listen tcp 0.0.0.0:8080: bind: address already in use',
+    '预检'
+  );
+  assert.match(port, /端口已被占用/);
+
+  const image = failureText('Error response from daemon: No such image: demo/server:1', '预检');
+  assert.match(image, /缺少所需镜像/);
+
+  const platform = failureText('Error response from daemon: exec format error', '预检');
+  assert.match(platform, /镜像架构与目标主机不一致/);
+
+  const daemon = failureText(
+    'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?',
+    '预检'
+  );
+  assert.match(daemon, /Docker 已启动/);
+});
+
+test('backend sentences are kept instead of a generic retry hint', () => {
+  const external = failureText(
+    '预检失败：上一版本使用的 Compose 清单位于部署目录外：/srv/app.yml；本次会直接使用该文件停止旧版本并在失败时恢复，请保持该文件可用',
+    '预检'
+  );
+  assert.match(external, /位于部署目录外/);
+  assert.doesNotMatch(external, /预检失败：预检失败/);
+  assert.doesNotMatch(external, /Docker 未能完成操作/);
 });
 
 test('diagnostic lines stay out of the main failure message', () => {

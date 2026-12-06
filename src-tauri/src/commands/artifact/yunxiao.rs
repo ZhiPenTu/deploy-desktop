@@ -286,6 +286,7 @@ pub(super) fn release_from_flow_detail(
         md5: json_str(&artifact, "md5").to_string(),
         download_url,
         local_dir: String::new(),
+        local_archive: String::new(),
     }))
 }
 

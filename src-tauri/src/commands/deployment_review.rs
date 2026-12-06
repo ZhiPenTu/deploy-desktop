@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::core::process;
+use crate::core::{path_guard, process};
 
 use super::bundle::{ArtifactKind, ArtifactRoot, Bundle};
 use super::docker_setup::docker_command;
@@ -79,6 +79,9 @@ pub struct DeploymentReview {
     pub desired_compose: String,
     pub install_dir: String,
     pub has_deployment: bool,
+    pub project_name: String,
+    pub current_project_name: String,
+    pub project_changed: bool,
     pub target_checked: bool,
     pub image_check: String,
     pub docker_running: bool,
@@ -92,6 +95,7 @@ pub struct DeploymentReview {
     pub missing_images: Vec<String>,
     pub unready_images: Vec<String>,
     pub issues: Vec<String>,
+    pub warnings: Vec<String>,
     pub ready: bool,
     pub can_first_deploy: bool,
     pub can_incremental_update: bool,
@@ -125,11 +129,12 @@ pub async fn inspect_deployment_review(
     match &review {
         Ok(value) => log::info!(
             target: "review",
-            "部署核对完成：就绪={} 可首次部署={} 可增量更新={} 待处理 {} 项",
+            "部署核对完成：就绪={} 可首次部署={} 可增量更新={} 阻断 {} 项 提示 {} 项",
             value.ready,
             value.can_first_deploy,
             value.can_incremental_update,
-            value.issues.len()
+            value.issues.len(),
+            value.warnings.len()
         ),
         Err(error) => log::error!(target: "review", "部署核对失败：{error}"),
     }
@@ -302,24 +307,12 @@ struct ArtifactProbe {
     expected: Vec<ArtifactExpectedFile>,
 }
 
-fn posix_join(base: &str, child: &str) -> String {
-    let base = base.trim().trim_end_matches('/');
-    let child = child.trim().trim_start_matches('/');
-    if child.is_empty() {
-        base.to_string()
-    } else if base.is_empty() {
-        child.to_string()
-    } else {
-        format!("{base}/{child}")
-    }
-}
-
 fn artifact_probes(bundle: &Bundle, install: &str, remote: bool) -> Vec<ArtifactProbe> {
     let deploy_rel = bundle.deploy_source_rel();
     let local_install = Path::new(install);
     let local_deploy = local_install.join(&deploy_rel);
     let remote_install = install.trim().trim_end_matches('/');
-    let remote_deploy = posix_join(remote_install, &deploy_rel);
+    let remote_deploy = path_guard::target_join(remote_install, &deploy_rel);
     bundle
         .descriptor
         .artifacts
@@ -348,12 +341,9 @@ fn artifact_probes(bundle: &Bundle, install: &str, remote: bool) -> Vec<Artifact
                 ArtifactRoot::Deploy => (local_deploy.clone(), remote_deploy.as_str()),
             };
             let target = if remote {
-                posix_join(remote_base, &artifact.path)
+                path_guard::target_join(remote_base, &artifact.path)
             } else {
-                local_base
-                    .join(artifact.path.trim())
-                    .to_string_lossy()
-                    .to_string()
+                path_guard::target_join(&local_base.to_string_lossy(), artifact.path.trim())
             };
             let expected: Vec<ArtifactExpectedFile> = owned
                 .iter()
@@ -574,6 +564,20 @@ fn local_artifact_snapshot(probe: &ArtifactProbe) -> ArtifactSnapshot {
         ArtifactKind::File if metadata.is_file() => {
             local_file_snapshot(path, probe.expected.first())
         }
+        ArtifactKind::File if metadata.is_dir() => match local_empty_directory(path) {
+            Ok(true) => ArtifactSnapshot {
+                status: "missing".to_string(),
+                ..Default::default()
+            },
+            Ok(false) => ArtifactSnapshot {
+                status: "invalid".to_string(),
+                ..Default::default()
+            },
+            Err(_) => ArtifactSnapshot {
+                status: "unconfirmed".to_string(),
+                ..Default::default()
+            },
+        },
         ArtifactKind::Dir if metadata.is_dir() => match local_tree_unsafe(path) {
             Ok(true) => ArtifactSnapshot {
                 status: "invalid".to_string(),
@@ -599,6 +603,17 @@ fn local_artifact_snapshot(probe: &ArtifactProbe) -> ArtifactSnapshot {
             status: "invalid".to_string(),
             ..Default::default()
         },
+    }
+}
+
+/// 文件制品的目标被 Docker 提前创建为空目录时，完整版本部署可以直接替换。
+/// 非空目录仍按类型冲突处理，避免误删用户文件。
+fn local_empty_directory(path: &Path) -> std::io::Result<bool> {
+    let mut entries = fs::read_dir(path)?;
+    match entries.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(error)) => Err(error),
     }
 }
 
@@ -714,8 +729,26 @@ fn local_compose_snapshot(install: &Path) -> Result<TargetSnapshot, String> {
         checked: true,
         ..TargetSnapshot::default()
     };
-    for name in crate::core::compose::SEARCH_CANDIDATES {
-        let path = install.join(name);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(record) = super::bundle::read_deployed_record(install) {
+        let stored = record.effective_compose.trim();
+        if !stored.is_empty() && !path_guard::has_parent_dir(Path::new(stored)) {
+            let path = if path_guard::is_absolute(stored) {
+                PathBuf::from(stored)
+            } else {
+                install.join(stored)
+            };
+            if path_guard::path_is_within(install, &path) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates.extend(
+        crate::core::compose::SEARCH_CANDIDATES
+            .iter()
+            .map(|name| install.join(name)),
+    );
+    for path in candidates {
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_file() => {
                 target.compose = read_compose(&path)?;
@@ -951,6 +984,11 @@ artifact_parent_state() {{
   if [ -x "/" ]; then return 0; fi
   return 1
 }}
+artifact_dir_empty() {{
+  [ -d "$1" ] || return 1
+  artifact_entries=$(find "$1" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || return 1
+  [ -z "$artifact_entries" ]
+}}
 artifact_sha256() {{
   if command -v sha256sum >/dev/null 2>&1; then
     if hash_output=$(sha256sum "$1" 2>/dev/null); then printf '%s' "${{hash_output%% *}}"; fi
@@ -1037,11 +1075,11 @@ fn remote_artifact_probe_script(index: usize, probe: &ArtifactProbe) -> String {
         ArtifactKind::File => {
             let Some(expected) = probe.expected.first() else {
                 return format!(
-                    "ARTIFACT_PATH={path}\nif [ -L \"$ARTIFACT_PATH\" ]; then\n  printf 'ARTIFACT|{index}|invalid|0|0\\n'\nelif [ -f \"$ARTIFACT_PATH\" ]; then\n  printf 'ARTIFACT|{index}|present|%s|1\\n' \"$(artifact_stat \"$ARTIFACT_PATH\")\"\nelif [ -e \"$ARTIFACT_PATH\" ]; then\n  printf 'ARTIFACT|{index}|invalid|0|0\\n'\nelse\n  artifact_parent_state \"$(dirname \"$ARTIFACT_PATH\")\" || artifact_state=$?\n  if [ \"${{artifact_state:-0}}\" -eq 1 ]; then\n    printf 'ARTIFACT|{index}|unconfirmed|0|0\\n'\n  else\n    printf 'ARTIFACT|{index}|missing|0|0\\n'\n  fi\nfi\n"
+                    "ARTIFACT_PATH={path}\nif [ -L \"$ARTIFACT_PATH\" ]; then\n  printf 'ARTIFACT|{index}|invalid|0|0\\n'\nelif [ -f \"$ARTIFACT_PATH\" ]; then\n  printf 'ARTIFACT|{index}|present|%s|1\\n' \"$(artifact_stat \"$ARTIFACT_PATH\")\"\nelif [ -e \"$ARTIFACT_PATH\" ]; then\n  if [ -d \"$ARTIFACT_PATH\" ] && artifact_dir_empty \"$ARTIFACT_PATH\"; then\n    printf 'ARTIFACT|{index}|missing|0|0\\n'\n  else\n    printf 'ARTIFACT|{index}|invalid|0|0\\n'\n  fi\nelse\n  artifact_parent_state \"$(dirname \"$ARTIFACT_PATH\")\" || artifact_state=$?\n  if [ \"${{artifact_state:-0}}\" -eq 1 ]; then\n    printf 'ARTIFACT|{index}|unconfirmed|0|0\\n'\n  else\n    printf 'ARTIFACT|{index}|missing|0|0\\n'\n  fi\nfi\n"
                 );
             };
             format!(
-                "ARTIFACT_PATH={path}\nif [ -L \"$ARTIFACT_PATH\" ]; then\n  printf 'ARTIFACT|{index}|invalid|0|0\\n'\nelif [ -f \"$ARTIFACT_PATH\" ]; then\n  artifact_size=$(artifact_stat \"$ARTIFACT_PATH\")\n  artifact_digest=$(artifact_sha256 \"$ARTIFACT_PATH\")\n  if [ -z \"$artifact_digest\" ]; then\n    printf 'ARTIFACT|{index}|unconfirmed|%s|1\\n' \"$artifact_size\"\n  elif [ \"$artifact_size\" = {size} ] && [ \"$artifact_digest\" = {digest} ]; then\n    printf 'ARTIFACT|{index}|present|%s|1\\n' \"$artifact_size\"\n  else\n    printf 'ARTIFACT|{index}|incomplete|%s|1\\n' \"$artifact_size\"\n  fi\nelif [ -e \"$ARTIFACT_PATH\" ]; then\n  printf 'ARTIFACT|{index}|invalid|0|0\\n'\nelse\n  artifact_state=0\n  artifact_parent_state \"$(dirname \"$ARTIFACT_PATH\")\" || artifact_state=$?\n  if [ \"$artifact_state\" -eq 1 ]; then\n    printf 'ARTIFACT|{index}|unconfirmed|0|0\\n'\n  else\n    printf 'ARTIFACT|{index}|missing|0|0\\n'\n  fi\nfi\n",
+                "ARTIFACT_PATH={path}\nif [ -L \"$ARTIFACT_PATH\" ]; then\n  printf 'ARTIFACT|{index}|invalid|0|0\\n'\nelif [ -f \"$ARTIFACT_PATH\" ]; then\n  artifact_size=$(artifact_stat \"$ARTIFACT_PATH\")\n  artifact_digest=$(artifact_sha256 \"$ARTIFACT_PATH\")\n  if [ -z \"$artifact_digest\" ]; then\n    printf 'ARTIFACT|{index}|unconfirmed|%s|1\\n' \"$artifact_size\"\n  elif [ \"$artifact_size\" = {size} ] && [ \"$artifact_digest\" = {digest} ]; then\n    printf 'ARTIFACT|{index}|present|%s|1\\n' \"$artifact_size\"\n  else\n    printf 'ARTIFACT|{index}|incomplete|%s|1\\n' \"$artifact_size\"\n  fi\nelif [ -e \"$ARTIFACT_PATH\" ]; then\n  if [ -d \"$ARTIFACT_PATH\" ] && artifact_dir_empty \"$ARTIFACT_PATH\"; then\n    printf 'ARTIFACT|{index}|missing|0|0\\n'\n  else\n    printf 'ARTIFACT|{index}|invalid|0|0\\n'\n  fi\nelse\n  artifact_state=0\n  artifact_parent_state \"$(dirname \"$ARTIFACT_PATH\")\" || artifact_state=$?\n  if [ \"$artifact_state\" -eq 1 ]; then\n    printf 'ARTIFACT|{index}|unconfirmed|0|0\\n'\n  else\n    printf 'ARTIFACT|{index}|missing|0|0\\n'\n  fi\nfi\n",
                 size = expected.size,
                 digest = shell_quote(&expected.sha256)
             )
@@ -1049,7 +1087,7 @@ fn remote_artifact_probe_script(index: usize, probe: &ArtifactProbe) -> String {
         ArtifactKind::Dir => {
             let mut checks = String::new();
             for file in &probe.expected {
-                let target = shell_quote(&posix_join(&probe.target, &file.relative));
+                let target = shell_quote(&path_guard::target_join(&probe.target, &file.relative));
                 checks.push_str(&format!(
                     "    if [ \"$artifact_state\" = present ]; then\n      if [ -L {target} ] || [ ! -f {target} ]; then\n        artifact_state=incomplete\n      else\n        artifact_size=$(artifact_stat {target})\n        artifact_digest=$(artifact_sha256 {target})\n        if [ -z \"$artifact_digest\" ]; then\n          artifact_state=unconfirmed\n        elif [ \"$artifact_size\" != {size} ] || [ \"$artifact_digest\" != {digest} ]; then\n          artifact_state=incomplete\n        fi\n      fi\n    fi\n",
                     size = file.size,
@@ -1331,6 +1369,23 @@ fn compare_with_artifacts(
         serde_yaml::Value::Null
     };
     let mut issues = Vec::new();
+    let mut warnings = Vec::new();
+    let project_name = desired_doc
+        .get("name")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let current_project_name = current_doc
+        .get("name")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let project_changed = has_deployment
+        && !project_name.is_empty()
+        && !current_project_name.is_empty()
+        && project_name != current_project_name;
     if !target.docker_running {
         issues.push("目标主机的 Docker 不可用，请先完成环境检测并启动 Docker".to_string());
     }
@@ -1524,14 +1579,16 @@ fn compare_with_artifacts(
             "目标 Docker 缺少 {missing_count} 个镜像，可在下方拉取或导入。"
         ));
     }
+    // 镜像已存在但架构不一致或状态读取失败时，由部署前预检再次核对；
+    // 启动失败会触发自动恢复，因此不再阻止进入部署。
     if mismatch_count > 0 {
-        issues.push(format!(
-            "{mismatch_count} 个镜像与目标架构不匹配，可在下方重新拉取适配版本。"
+        warnings.push(format!(
+            "{mismatch_count} 个镜像与目标架构不匹配，仍可尝试部署，启动失败会自动恢复上一版本。"
         ));
     }
     if failed_count > 0 {
-        issues.push(format!(
-            "{failed_count} 个镜像状态无法读取，请重新检查；若 Docker 未运行，请先启动 Docker。"
+        warnings.push(format!(
+            "{failed_count} 个镜像状态无法读取，部署前预检会再次核对。"
         ));
     }
     if invalid_count > 0 {
@@ -1570,12 +1627,12 @@ fn compare_with_artifacts(
         }
         if unconfirmed > 0 {
             artifact_issues.push(format!(
-                "有 {unconfirmed} 个制品文件无法核对内容，可勾选对应组件后整体替换。"
+                "有 {unconfirmed} 个制品文件无法核对内容，部署完整版本时会整体替换。"
             ));
         }
         if invalid > 0 {
             artifact_issues.push(format!(
-                "有 {invalid} 个制品路径与交付包声明的类型不一致或包含符号链接，可勾选对应组件后整体替换。"
+                "有 {invalid} 个制品路径与交付包声明的类型不一致或包含符号链接，部署时会整体替换；目标为非空目录或符号链接时仍会停止写入。"
             ));
         }
     } else {
@@ -1589,12 +1646,12 @@ fn compare_with_artifacts(
             .count();
         if unconfirmed > 0 {
             artifact_issues.push(format!(
-                "有 {unconfirmed} 个制品文件无法核对内容，可直接写入替换。"
+                "有 {unconfirmed} 个制品文件无法核对内容，首次部署会直接写入。"
             ));
         }
         if invalid > 0 {
             artifact_issues.push(format!(
-                "有 {invalid} 个制品路径与交付包声明的类型不一致或包含符号链接，可直接写入替换。"
+                "有 {invalid} 个制品路径与交付包声明的类型不一致或包含符号链接，部署时会整体替换；目标为非空目录或符号链接时仍会停止写入。"
             ));
         }
     }
@@ -1607,6 +1664,9 @@ fn compare_with_artifacts(
         desired_compose: desired.to_string(),
         install_dir: install.to_string(),
         has_deployment,
+        project_name,
+        current_project_name,
+        project_changed,
         target_checked: target.checked,
         image_check: "unavailable".to_string(),
         docker_running: target.docker_running,
@@ -1620,6 +1680,7 @@ fn compare_with_artifacts(
         missing_images,
         unready_images,
         issues,
+        warnings,
         ready,
         can_first_deploy: ready && !has_deployment,
         can_incremental_update: ready && has_deployment && supported_update_layout,
@@ -1740,6 +1801,28 @@ fn normalize_directory(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn real_bundle_review() {
+        let bundle = std::env::var("DEPLOY_REAL_BUNDLE").expect("缺少 DEPLOY_REAL_BUNDLE");
+        let install = std::env::var("DEPLOY_REAL_INSTALL").expect("缺少 DEPLOY_REAL_INSTALL");
+        match review_blocking(bundle, install, None, None, None, None, None) {
+            Ok(review) => println!(
+                "核对通过：就绪={} 阻断={:?} 提示={:?} 镜像检查={} Docker={} Compose={} 服务={} 镜像={} 制品={}",
+                review.ready,
+                review.issues,
+                review.warnings,
+                review.image_check,
+                review.docker_running,
+                review.compose_available,
+                review.services.len(),
+                review.images.len(),
+                review.artifacts.len()
+            ),
+            Err(error) => panic!("核对失败：{error}"),
+        }
+    }
 
     fn snapshot(compose: &str, statuses: &[(usize, &str)]) -> TargetSnapshot {
         let mut target = TargetSnapshot {
@@ -1884,8 +1967,9 @@ mod tests {
             snapshot("", &[]),
         )
         .unwrap();
-        assert!(!unknown.ready);
+        assert!(unknown.ready);
         assert_eq!(unknown.images[0].status, "check_failed");
+        assert!(!unknown.warnings.is_empty());
     }
 
     #[test]
@@ -1945,6 +2029,8 @@ mod tests {
         assert_eq!(review.images[1].status, "platform_mismatch");
         assert!(review.images[1].pullable);
         assert!(review.images[1].detail.contains("该摘要不含目标架构"));
+        assert!(review.ready);
+        assert!(!review.warnings.is_empty());
     }
 
     #[test]
@@ -2074,7 +2160,7 @@ mod tests {
     }
 
     #[test]
-    fn artifact_type_conflicts_are_reported_as_invalid() {
+    fn empty_directories_at_file_targets_are_replaceable() {
         let root = std::env::temp_dir().join(format!(
             "deploy-review-artifact-type-{}-{:?}",
             std::process::id(),
@@ -2084,6 +2170,13 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(root.join("conflict")).unwrap();
         let probes = vec![file_probe(&root.join("conflict"), b"ready")];
+        let states = inspect_local_artifacts(&probes);
+        assert_eq!(
+            artifact_reviews(&probes, &states)[0].status.as_str(),
+            "missing"
+        );
+
+        fs::write(root.join("conflict/keep.txt"), b"keep").unwrap();
         let states = inspect_local_artifacts(&probes);
         assert_eq!(
             artifact_reviews(&probes, &states)[0].status.as_str(),
@@ -2114,13 +2207,20 @@ mod tests {
     }
 
     #[test]
-    fn remote_artifact_targets_use_posix_paths() {
+    fn remote_artifact_targets_follow_the_target_path_style() {
         assert_eq!(
-            posix_join("/srv/demo", "deploy/docker-compose.yml"),
+            path_guard::target_join("/srv/demo", "deploy/docker-compose.yml"),
             "/srv/demo/deploy/docker-compose.yml"
         );
-        assert_eq!(posix_join("/srv/demo/", "/deploy/app"), "/srv/demo/deploy/app");
-        assert_eq!(posix_join("/srv/demo", ""), "/srv/demo");
+        assert_eq!(
+            path_guard::target_join(r"D:\400mbushu", "deploy/docker-compose.yml"),
+            r"D:\400mbushu\deploy\docker-compose.yml"
+        );
+        assert_eq!(
+            path_guard::target_join("/srv/demo/", "/deploy/app"),
+            "/srv/demo/deploy/app"
+        );
+        assert_eq!(path_guard::target_join("/srv/demo", ""), "/srv/demo");
     }
 
     #[test]
@@ -2276,6 +2376,28 @@ mod tests {
         assert!(review.can_incremental_update);
         assert!(!review.can_first_deploy);
         assert!(review.issues.is_empty());
+    }
+
+    #[test]
+    fn compose_project_change_is_reported_without_blocking() {
+        let desired = "name: tt-net-manager\nservices:\n  web:\n    image: nginx:1.27\n";
+        let current =
+            "name: tt-net-manager-lowmem\nservices:\n  web:\n    image: nginx:1.27\n";
+        let services = parse_services(desired).unwrap();
+        let target = snapshot(current, &[(0, "ready")]);
+        let review = compare(
+            "deploy/docker-compose.yml",
+            "/srv/demo",
+            desired,
+            &services,
+            &unique_images(&services),
+            target,
+        )
+        .unwrap();
+        assert!(review.project_changed);
+        assert_eq!(review.project_name, "tt-net-manager");
+        assert_eq!(review.current_project_name, "tt-net-manager-lowmem");
+        assert!(review.ready);
     }
 
     #[test]
@@ -2508,6 +2630,8 @@ mod tests {
         fs::create_dir_all(root.join("site-dir")).unwrap();
         fs::write(root.join("site-dir/one.txt"), b"first").unwrap();
         fs::create_dir_all(root.join("conflict")).unwrap();
+        fs::write(root.join("conflict/keep.txt"), b"keep").unwrap();
+        fs::create_dir_all(root.join("placeholder")).unwrap();
         fs::create_dir_all(root.join("linked")).unwrap();
         fs::write(root.join("linked/one.txt"), b"first").unwrap();
         std::os::unix::fs::symlink(root.join("linked/one.txt"), root.join("linked/link.txt")).unwrap();
@@ -2637,6 +2761,21 @@ esac
                             sha256: crate::commands::bundle::sha256_hex(b"other"),
                         },
                     ],
+                }, ArtifactProbe {
+                    key: "placeholder".to_string(),
+                    label: "空目录占位".to_string(),
+                    source: "placeholder.txt".to_string(),
+                    root: "deploy".to_string(),
+                    path: "placeholder".to_string(),
+                    kind: ArtifactKind::File,
+                    target: root.join("placeholder").to_string_lossy().to_string(),
+                    expected_bytes: 7,
+                    expected_files: 1,
+                    expected: vec![ArtifactExpectedFile {
+                        relative: String::new(),
+                        size: 7,
+                        sha256: crate::commands::bundle::sha256_hex(b"payload"),
+                    }],
                 }],
             ))
             .env("PATH", std::env::join_paths(&paths).unwrap())
@@ -2708,6 +2847,13 @@ esac
                 .get(&5)
                 .map(|artifact| artifact.status.as_str()),
             Some("incomplete")
+        );
+        assert_eq!(
+            target
+                .artifact_states
+                .get(&6)
+                .map(|artifact| artifact.status.as_str()),
+            Some("missing")
         );
         assert!(target.artifacts_checked);
         assert_eq!(target.containers[0].health, "healthy");

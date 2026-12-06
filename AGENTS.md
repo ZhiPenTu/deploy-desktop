@@ -28,6 +28,16 @@
 - 修改部署逻辑前，先核对实际的配置、制品格式、命令调用和执行目标，不凭界面文案推断行为。
 - 不在代码、日志、截图、示例或提交中暴露密码、令牌、真实客户信息或内部环境信息。
 
+## 外部命令与跨平台
+
+- 需要执行外部命令时，优先使用 Windows、macOS、Linux 都具备的通用命令，或优先用 Rust / Node 在进程内实现同等能力（解包、编码、摘要、空间统计等）。
+- 只存在于单一平台的命令（`systemctl`、`sw_vers`、`sysctl`、`lsof`、`sshpass`、`expect`、`open`、`xdg-open`、`powershell`、`rundll32` 等）必须在代码中按平台分支处理，并在不支持的平台上给出明确提示，不能静默失败或返回错误数据。
+- 不得依赖 shell 内建工具完成关键步骤：`base64`、`df`、`lsof`、`tar`、`cp`、`chmod` 等在 Windows 上缺失或行为不同，改为进程内实现或提供等价分支。
+- 本地执行 Bash 脚本的路径（如局域网部署脚本）必须确认目标平台存在 `bash`；Windows 默认没有，需改用 Rust 实现或在界面说明该功能仅在 macOS / Linux 可用。
+- 子进程在 Windows 上必须隐藏控制台窗口，统一通过 `core::process::hide_console` 设置，不单独散落 `creation_flags`。
+- 远程脚本（`shell/*.sh`）只在 Linux 目标机执行，可使用 POSIX 工具；新增依赖时同步更新目标机前置检查与提示。
+- 新增或修改外部命令调用后，在 `CONTRIBUTING.md` 的提交前检查中确认跨平台清单已更新。
+
 ## 变更与验证
 
 - 保留工作区中已有的未提交修改，不覆盖、回退或顺带整理与任务无关的内容。
@@ -36,3 +46,11 @@
 - 界面变更还需检查实际渲染和关键交互，人工确认没有混入开发说明。文案检查脚本通过不代表此规则已自动验证。
 - 区分本地检查、浏览器模拟、桌面运行、真实 SSH 与目标环境验证；未验证的结果应明确说明，不宣称已完成真实部署。
 - 不提交依赖目录、构建目录、安装包或其他临时产物。
+
+## 构建缓存清理
+
+- 先用 `npm run clean:cache -- --dry-run` 确认范围，再执行 `npm run clean:cache`；需要同时处理 worktree 时加 `--worktrees`。
+- 默认只删除 `src-tauri/target/debug/incremental`，保留 `target/debug/deps`、`target/release`、Cargo 注册表和 `node_modules`，保证下次构建复用依赖。
+- `--deep` 会删除整个 `target/debug`，只在磁盘紧张且可接受重新编译依赖时手动使用；不得接入 `predev`、`prebuild`、CI 或部署流程。
+- 不清理 `~/.cargo`、`src-tauri/target/release/bundle`、用户数据、部署产物和凭据。
+- 清理前确认没有运行中的 Cargo/Tauri 构建；清理后如需交付验证，重新执行相关 Rust 检查或构建。

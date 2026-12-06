@@ -1,7 +1,7 @@
 //! 本机增量更新。预检只读取文件与 Docker，执行阶段不删除数据卷。
 use std::collections::BTreeSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::Emitter;
 
-use super::bundle::{ArtifactRoot, Bundle, IMAGE_COMPONENT};
+use super::bundle::{default_components, ArtifactRoot, Bundle, IMAGE_COMPONENT};
 use super::remote_update::RemoteUpdateProgress;
 use crate::core::{backup, compose, path_guard, process};
 
@@ -175,6 +175,19 @@ fn run_update(
     backup: bool,
     dry_run: bool,
 ) -> Result<LocalUpdateResult, String> {
+    if !backup {
+        return Err("当前版本已改为完整版本部署，不支持关闭部署前备份".to_string());
+    }
+    let bundle = Bundle::load(Path::new(bundle_dir.trim()))?;
+    let expected = default_components(&bundle);
+    let mut actual = components.clone();
+    let mut expected_sorted = expected;
+    actual.sort();
+    actual.dedup();
+    expected_sorted.sort();
+    if actual != expected_sorted {
+        return Err("当前版本已改为完整版本部署，不支持部分组件更新".to_string());
+    }
     static LOCAL_UPDATE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCAL_UPDATE_LOCK
         .try_lock()
@@ -280,6 +293,10 @@ fn run_update(
     } else {
         None
     };
+    // 标记持续到整个更新结束：更新期间该备份不会出现在清理列表里。
+    let _backup_marker = backup_dir
+        .as_ref()
+        .map(|dir| BackupMarkerGuard::new(dir.clone(), plan.root.clone()));
     env_guard.disarm();
     let mut stopped_services = BTreeSet::new();
     let mut deferred_cleanup = Vec::new();
@@ -334,12 +351,7 @@ fn run_update(
             "重启受影响的服务并等待就绪",
         );
         if plan.config_selected || plan.image_selected {
-            // 禁止联网拉取或隐式构建，离线更新仅使用预检/导入的镜像。
-            compose_output(
-                &plan,
-                &effective,
-                &["up", "-d", "--pull", "never", "--no-build", "--remove-orphans"],
-            )?;
+            apply_compose_update(&plan, &effective)?;
         }
         if !plan.services.is_empty() {
             let mut args = vec!["restart"];
@@ -1093,10 +1105,11 @@ fn check_images_available(config: &Value) -> Result<(), String> {
                 return Err(format!("服务 {name} 的镜像摘要无效，请重新获取制品"));
             }
         }
-        docker_output(
-            &["image", "inspect", "--format", "{{.Id}}", "--", image],
-            &format!("检查服务 {name} 的离线镜像"),
-        )?;
+        if !super::version_deploy::local_image_exists(image)? {
+            return Err(format!(
+                "本机缺少镜像 {image}，请先在镜像管理中准备该镜像"
+            ));
+        }
     }
     Ok(())
 }
@@ -1149,56 +1162,9 @@ fn check_backup_space(plan: &UpdatePlan) -> Result<(), String> {
                     .saturating_add(tree_bytes(&item.source)?),
             )
         })?;
-    #[cfg(unix)]
-    {
-        let output = Command::new("df")
-            .arg("-Pk")
-            .arg(&plan.root)
-            .output()
-            .map_err(|_| "无法检查部署分区空间".to_string())?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let available = text
-            .lines()
-            .last()
-            .and_then(|line| line.split_whitespace().nth(3))
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| "无法检查部署分区空间".to_string())?
-            * 1024;
-        if !output.status.success() || available < required {
-            return Err("部署分区空间不足，请清理后再更新".to_string());
-        }
-    }
-    #[cfg(windows)]
-    {
-        // 命令是固定文本，不把用户路径插入 PowerShell 表达式。
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", "Get-PSDrive -PSProvider FileSystem | Select-Object Root,Free | ConvertTo-Json -Compress"])
-            .output().map_err(|_| "无法检查部署分区空间".to_string())?;
-        if !output.status.success() {
-            return Err("无法检查部署分区空间".to_string());
-        }
-        let drives: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| "无法检查部署分区空间".to_string())?;
-        let entries: Vec<&Value> = match drives.as_array() {
-            Some(entries) => entries.iter().collect(),
-            None => vec![&drives],
-        };
-        let available = entries
-            .iter()
-            .find_map(|drive| {
-                let drive_root = drive.get("Root")?.as_str()?;
-                plan.root
-                    .to_string_lossy()
-                    .trim_start_matches(r"\\?\")
-                    .to_lowercase()
-                    .starts_with(&drive_root.to_lowercase())
-                    .then(|| drive.get("Free").and_then(Value::as_u64))
-                    .flatten()
-            })
-            .ok_or_else(|| "无法检查部署分区空间".to_string())?;
-        if available < required {
-            return Err("部署分区空间不足，请清理后再更新".to_string());
-        }
+    let available = crate::core::disk::available_bytes(&plan.root)?;
+    if available < required {
+        return Err("部署分区空间不足，请清理后再更新".to_string());
     }
     Ok(())
 }
@@ -1246,8 +1212,12 @@ fn create_backup(plan: &UpdatePlan, previous_env: Option<&[u8]>) -> Result<PathB
     let parent = plan.root.join("backup");
     validate_destination(&plan.root, &parent)?;
     fs::create_dir_all(&parent).map_err(|_| "创建备份目录失败，请检查权限".to_string())?;
+    ensure_real_directory(&parent, "备份目录")?;
     let backup_dir = parent.join(format!("update-{}", backup::unique_suffix()));
     fs::create_dir(&backup_dir).map_err(|_| "创建备份目录失败".to_string())?;
+    fs::write(backup_dir.join(UPDATING_MARKER), b"")
+        .map_err(|_| "创建备份时无法写入状态标记，请检查权限".to_string())?;
+    let version = current_deployed_version(&plan.root);
     for item in &plan.replacements {
         let existing = plan.root.join(&item.relative);
         if existing.exists() {
@@ -1266,7 +1236,128 @@ fn create_backup(plan: &UpdatePlan, previous_env: Option<&[u8]>) -> Result<PathB
             content,
         )?;
     }
+    // 版本标记最后写入：既不会被同名产物覆盖，也只在备份完成后出现。
+    let meta_dir = parent.join(BACKUP_META_DIR);
+    fs::create_dir_all(&meta_dir)
+        .map_err(|_| "创建备份版本目录失败，请检查权限".to_string())?;
+    ensure_real_directory(&meta_dir, "备份版本目录")?;
+    let backup_name = backup_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let meta_path = meta_dir.join(format!("{backup_name}.json"));
+    write_backup_meta(&meta_path, &version)?;
     Ok(backup_dir)
+}
+
+const UPDATING_MARKER: &str = ".updating";
+const BACKUP_META_DIR: &str = ".meta";
+
+struct BackupMarkerGuard {
+    backup_dir: PathBuf,
+    install_root: PathBuf,
+}
+
+impl BackupMarkerGuard {
+    fn new(backup_dir: PathBuf, install_root: PathBuf) -> Self {
+        Self {
+            backup_dir,
+            install_root,
+        }
+    }
+
+    fn safe_marker(&self) -> Option<PathBuf> {
+        if fs::symlink_metadata(&self.install_root)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            return None;
+        }
+        let relative = self.backup_dir.strip_prefix(&self.install_root).ok()?;
+        let mut parts = relative.components();
+        let Some(std::path::Component::Normal(first)) = parts.next() else {
+            return None;
+        };
+        let Some(std::path::Component::Normal(name)) = parts.next() else {
+            return None;
+        };
+        if first != std::ffi::OsStr::new("backup")
+            || parts.next().is_some()
+            || !name.to_string_lossy().starts_with("update-")
+        {
+            return None;
+        }
+        let mut cursor = self.install_root.clone();
+        for part in relative.components() {
+            cursor.push(part);
+            let metadata = fs::symlink_metadata(&cursor).ok()?;
+            if metadata.file_type().is_symlink() {
+                return None;
+            }
+        }
+        if !fs::symlink_metadata(&self.backup_dir).ok()?.is_dir() {
+            return None;
+        }
+        let marker = self.backup_dir.join(UPDATING_MARKER);
+        let metadata = fs::symlink_metadata(&marker).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return None;
+        }
+        Some(marker)
+    }
+}
+
+impl Drop for BackupMarkerGuard {
+    fn drop(&mut self) {
+        if let Some(marker) = self.safe_marker() {
+            let _ = fs::remove_file(marker);
+        }
+    }
+}
+
+fn ensure_real_directory(path: &Path, label: &str) -> Result<(), String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("读取{label}失败：{error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!("{label}不是普通目录，已停止更新"));
+    }
+    Ok(())
+}
+
+fn write_backup_meta(path: &Path, version: &str) -> Result<(), String> {
+    let payload = serde_json::to_vec(&serde_json::json!({ "version": version }))
+        .map_err(|_| "写入备份版本信息失败".to_string())?;
+    let temporary = path.with_extension(format!("tmp-{}", backup::unique_suffix()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|_| "写入备份版本信息失败，请检查权限".to_string())?;
+    file.write_all(&payload)
+        .map_err(|_| "写入备份版本信息失败，请检查权限".to_string())?;
+    drop(file);
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("保存备份版本信息失败：{error}"));
+    }
+    Ok(())
+}
+
+fn current_deployed_version(install_root: &Path) -> String {
+    let path = install_root.join(".deploy-desktop").join("deployed.json");
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return String::new();
+    };
+    super::deployment_backup::sanitize_version(
+        value
+            .get("version")
+            .and_then(|version| version.as_str())
+            .unwrap_or(""),
+    )
 }
 
 fn replace_path(source: &Path, target: &Path) -> Result<Option<PathBuf>, ReplaceError> {
@@ -1407,6 +1498,95 @@ fn stop_update_services(plan: &UpdatePlan, services: &[String]) -> Result<(), St
     let mut args = vec!["stop"];
     args.extend(services.iter().map(String::as_str));
     compose_output(plan, &plan.compose, &args).map(|_| ())
+}
+
+fn apply_compose_update(plan: &UpdatePlan, compose: &Path) -> Result<String, String> {
+    // 禁止联网拉取或隐式构建，离线更新仅使用预检/导入的镜像。
+    match compose_output(
+        plan,
+        compose,
+        &["up", "-d", "--pull", "never", "--no-build", "--remove-orphans"],
+    ) {
+        Ok(output) => Ok(output),
+        Err(error) if compose_rejects_pull_flag(&error) => {
+            let config = match compose_config(plan, compose) {
+                Ok(config) => config,
+                Err(check_error) => {
+                    log::warn!(
+                        target: "deploy",
+                        "当前 Compose 不支持 --pull，但无法确认镜像拉取策略，未自动回退：目录={} 错误={check_error}",
+                        plan.deploy_dir.display()
+                    );
+                    return Err(error);
+                }
+            };
+            if !compose_pull_is_offline_safe(&config) {
+                log::warn!(
+                    target: "deploy",
+                    "当前 Compose 不支持 --pull，但配置可能重新拉取镜像，未自动回退：目录={}",
+                    plan.deploy_dir.display()
+                );
+                return Err(error);
+            }
+            // Compose v2.8 之前没有 up --pull。预检已确认镜像存在，回退到默认
+            // 拉取策略不会联网补齐缺失镜像，也不会跳过导入后的镜像核对。
+            log::warn!(
+                target: "deploy",
+                "当前 Compose 不支持 --pull，改用默认拉取策略继续更新：目录={}",
+                plan.deploy_dir.display()
+            );
+            compose_output(
+                plan,
+                compose,
+                &["up", "-d", "--no-build", "--remove-orphans"],
+            )
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn compose_rejects_pull_flag(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("不支持 --pull")
+        || ((lower.contains("unknown flag") || lower.contains("flag provided but not defined"))
+            && lower.contains("pull"))
+}
+
+/// 去掉 `--pull never` 后，Compose 会按服务的 pull_policy 决定是否拉取镜像。
+/// 只有显式 never，或预检已确认存在且不会随 `latest` 重新拉取的配置才允许回退。
+fn compose_pull_is_offline_safe(config: &Value) -> bool {
+    let Some(services) = config.get("services").and_then(Value::as_object) else {
+        return false;
+    };
+    services
+        .values()
+        .filter(|service| {
+            service
+                .get("profiles")
+                .and_then(Value::as_array)
+                .map(|profiles| profiles.is_empty())
+                .unwrap_or(true)
+        })
+        .all(|service| match service.get("pull_policy").and_then(Value::as_str) {
+            Some("always") | Some("build") => false,
+            Some("never") => true,
+            _ => service
+                .get("image")
+                .and_then(Value::as_str)
+                .map(|image| !image_pulls_when_missing(image))
+                .unwrap_or(false),
+        })
+}
+
+fn image_pulls_when_missing(image: &str) -> bool {
+    if image.contains('@') {
+        return false;
+    }
+    let name = image.rsplit('/').next().unwrap_or(image);
+    match name.rsplit_once(':') {
+        None => true,
+        Some((_, tag)) => tag.eq_ignore_ascii_case("latest"),
+    }
 }
 
 fn wait_for_services(plan: &UpdatePlan, compose: &Path, services: &[String]) -> Result<(), String> {
@@ -1708,6 +1888,57 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_compose_versions_without_pull_flag() {
+        assert!(compose_rejects_pull_flag(
+            "Compose 操作失败：命令未执行成功\n原始输出：unknown flag: --pull"
+        ));
+        assert!(compose_rejects_pull_flag(
+            "Compose 操作失败：当前 Docker Compose 版本不支持 --pull，请升级 Docker Compose 后重试\n原始输出：WARN[0000] first\nWARN[0000] second"
+        ));
+        assert!(compose_rejects_pull_flag(
+            "flag provided but not defined: -pull"
+        ));
+        assert!(!compose_rejects_pull_flag("unknown flag: --remove-orphans"));
+        assert!(!compose_rejects_pull_flag(
+            "pull access denied for demo/api, repository does not exist"
+        ));
+    }
+
+    #[test]
+    fn compose_pull_fallback_keeps_updates_offline() {
+        assert!(compose_pull_is_offline_safe(&json!({
+            "services": { "api": { "image": "demo/api@sha256:aaaa" } }
+        })));
+        assert!(compose_pull_is_offline_safe(&json!({
+            "services": { "api": { "image": "demo/api:latest", "pull_policy": "never" } }
+        })));
+        assert!(!compose_pull_is_offline_safe(&json!({
+            "services": { "api": { "image": "demo/api:latest" } }
+        })));
+        assert!(!compose_pull_is_offline_safe(&json!({
+            "services": { "api": { "image": "demo/api" } }
+        })));
+        assert!(!compose_pull_is_offline_safe(&json!({
+            "services": { "api": { "image": "demo/api:1", "pull_policy": "always" } }
+        })));
+        assert!(compose_pull_is_offline_safe(&json!({
+            "services": {
+                "api": { "image": "demo/api:1" },
+                "debug": { "image": "demo/debug:latest", "profiles": ["debug"] }
+            }
+        })));
+        assert!(compose_pull_is_offline_safe(&json!({
+            "services": { "api": { "image": "demo/api:1", "pull_policy": "missing" } }
+        })));
+        assert!(compose_pull_is_offline_safe(&json!({
+            "services": { "api": { "image": "demo/api:tag@sha256:aaaa" } }
+        })));
+        assert!(!compose_pull_is_offline_safe(&json!({
+            "services": { "api": { "image": "demo/api@sha256:aaaa", "pull_policy": "always" } }
+        })));
+    }
+
+    #[test]
     fn compose_arguments_pass_environment_files_without_verbatim_prefix() {
         let fixture = Fixture::new();
         fixture.write("deploy/.env", "APP_PORT=8080\n");
@@ -1807,6 +2038,10 @@ mod tests {
         for folder in ["target", "bundle"] {
             fixture.write(&format!("{folder}/deploy/docker-compose.yml"), &compose_text("current"));
         }
+        fixture.write(
+            "target/.deploy-desktop/deployed.json",
+            r#"{"version":"1.2.3"}"#,
+        );
         fixture.write("target/deploy/nginx/stale.conf", "old");
         fixture.write("bundle/deploy/nginx/new.conf", "new");
         let bundle_dir = fixture
@@ -1823,6 +2058,18 @@ mod tests {
         )
         .unwrap();
         let backup = create_backup(&plan, None).unwrap();
+        let meta = backup
+            .parent()
+            .unwrap()
+            .join(".meta")
+            .join(format!(
+                "{}.json",
+                backup.file_name().unwrap().to_string_lossy()
+            ));
+        assert_eq!(
+            fs::read_to_string(meta).unwrap(),
+            r#"{"version":"1.2.3"}"#
+        );
         assert!(backup.join("deploy/docker-compose.yml").is_file());
         assert_eq!(
             fs::read_to_string(backup.join("deploy/nginx/stale.conf")).unwrap(),
@@ -1836,6 +2083,43 @@ mod tests {
             fs::read_to_string(fixture.0.join("target/deploy/nginx/new.conf")).unwrap(),
             "new"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_marker_guard_skips_symlinked_backup_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "deploy-marker-guard-{}",
+            backup::unique_suffix()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "deploy-marker-guard-outside-{}",
+            backup::unique_suffix()
+        ));
+        fs::create_dir_all(root.join("backup")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let outside = fs::canonicalize(outside).unwrap();
+        let external_marker = outside.join(UPDATING_MARKER);
+        fs::write(&external_marker, b"").unwrap();
+        symlink(&outside, root.join("backup/update-100-200-0")).unwrap();
+
+        drop(BackupMarkerGuard::new(
+            root.join("backup/update-100-200-0"),
+            root.clone(),
+        ));
+        assert!(external_marker.exists());
+
+        let backup = root.join("backup/update-100-200-1");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join(UPDATING_MARKER), b"").unwrap();
+        drop(BackupMarkerGuard::new(backup.clone(), root.clone()));
+        assert!(!backup.join(UPDATING_MARKER).exists());
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 
     #[test]

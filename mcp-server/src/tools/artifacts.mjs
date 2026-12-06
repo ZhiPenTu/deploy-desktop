@@ -12,6 +12,7 @@ import {
   removeArtifactToken,
   removeReleaseCacheEntry,
   requireArtifactSource,
+  sourceSignature,
   validateArtifactSource,
   writeArtifactToken
 } from '../artifact-sources.mjs';
@@ -116,12 +117,17 @@ export function registerArtifactsTools(register) {
     const path = (await mutateArtifactSources((list) => {
       const index = list.findIndex((source) => source.id === id);
       const previous = index >= 0 ? list[index] : null;
+      if (requestedId && !previous) {
+        throw new DeployError(`制品源不存在：${requestedId}`, { code: 'ARTIFACT_SOURCE_NOT_FOUND' });
+      }
+      const changed = previous && sourceSignature(previous) !== sourceSignature(record);
       const next = {
         ...record,
         id,
         hasToken,
-        lastVersion: previous?.lastVersion || '',
-        lastBundleDir: previous?.lastBundleDir || ''
+        lastVersion: changed ? '' : previous?.lastVersion || '',
+        lastBundleDir: changed ? '' : previous?.lastBundleDir || '',
+        cacheScopeChanged: Boolean(changed || previous?.cacheScopeChanged)
       };
       if (index >= 0) list[index] = next;
       else list.push(next);

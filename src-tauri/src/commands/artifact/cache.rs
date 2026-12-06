@@ -2,28 +2,74 @@
 //!
 //! 缓存只用于加速首屏与断网展示；下载地址可能带临时签名，不写入本机文件。
 
-use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
 use super::*;
+use crate::commands::bundle::read_archive_index;
 
 pub(super) fn cached_bundle_dir(
     config_root: &Path,
     source: &ArtifactSource,
     release: &ArtifactRelease,
 ) -> Option<PathBuf> {
-    let version = safe_version_key(&release.version);
-    let expected = config_root.join("bundles").join(&source.id).join(version);
-    if bundle_has_version(&expected, &release.version) {
-        return Some(expected);
+    validate_source_id(&source.id).ok()?;
+    let version = validate_artifact_version(&release.version).ok()?;
+    let archive = local_archive_path(config_root, &source.id, version);
+    if let Some(index) = read_archive_index(&archive) {
+        if !index.sha256.is_empty()
+            && index.metadata.version.trim() == version
+            && archive_matches_source(source, &index.source_key)
+        {
+            let prepared = prepared_bundle_dir(&archive, &index.sha256);
+            if bundle_has_version(&prepared, version) {
+                return Some(prepared);
+            }
+        }
     }
-
     let last_dir = source.last_bundle_dir.trim();
-    if last_dir.is_empty() || source.last_version.trim() != release.version.trim() {
+    if !last_dir.is_empty()
+        && (!archive.is_file()
+            || (source.cache_scope_changed
+                && cached_bundle_archive(config_root, source, release).is_none()))
+    {
+        let last_dir = PathBuf::from(last_dir);
+        if bundle_has_version(&last_dir, version) {
+            return Some(last_dir);
+        }
+    }
+    if archive.is_file() || source.cache_scope_changed {
         return None;
     }
-    let last_dir = PathBuf::from(last_dir);
-    bundle_has_version(&last_dir, &release.version).then_some(last_dir)
+    let expected = config_root.join("bundles").join(&source.id).join(version);
+    bundle_has_version(&expected, version).then_some(expected)
+}
+
+pub(super) fn attach_source_cache(config_root: &Path, source: &mut ArtifactSource) {
+    let mut release = ArtifactRelease {
+        version: source.last_version.clone(),
+        ..Default::default()
+    };
+    if (release.version.trim().is_empty() || release.version.trim() == "manual")
+        && !source.last_bundle_dir.trim().is_empty()
+    {
+        if let Some(legacy) = release_from_local_bundle(source, Path::new(&source.last_bundle_dir)) {
+            release.version = legacy.version;
+        }
+    }
+    attach_local_bundle(config_root, source, &mut release);
+    source.last_version = release.version;
+    source.last_bundle_dir = release.local_dir;
+    source.last_bundle_archive = release.local_archive;
+    if validate_source_id(&source.id).is_ok() {
+        let root = config_root.join("bundles").join(&source.id);
+        if root.is_dir() {
+            source.local_cache_dir = root.to_string_lossy().into_owned();
+        }
+    }
 }
 
 pub(super) fn bundle_has_version(dir: &Path, version: &str) -> bool {
@@ -35,6 +81,52 @@ pub(super) fn bundle_has_version(dir: &Path, version: &str) -> bool {
                 .map(|metadata| json_str(metadata, "version").trim() == version.trim())
                 .unwrap_or(false)
         })
+}
+
+/// 制品源目录下某个版本的原始交付包路径。
+pub(super) fn local_archive_path(config_root: &Path, source_id: &str, version: &str) -> PathBuf {
+    archive_path(
+        &config_root.join("bundles").join(source_id),
+        &safe_version_key(version),
+    )
+}
+
+pub(super) fn cached_bundle_archive(
+    config_root: &Path,
+    source: &ArtifactSource,
+    release: &ArtifactRelease,
+) -> Option<PathBuf> {
+    validate_source_id(&source.id).ok()?;
+    let version = validate_artifact_version(&release.version).ok()?;
+    let path = local_archive_path(config_root, &source.id, version);
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let key = read_archive_index(&path).map(|index| index.source_key).unwrap_or_default();
+    archive_matches_source(source, &key).then_some(path)
+}
+
+pub(super) fn archive_source_key(source: &ArtifactSource) -> String {
+    let fields = [
+        source.kind.as_str(),
+        &source.org_id,
+        &source.pipeline_id,
+        &source.artifact_name,
+        &source.download_url,
+    ];
+    let mut hasher = Sha256::new();
+    for field in fields {
+        hasher.update((field.len() as u64).to_le_bytes());
+        hasher.update(field);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn archive_matches_source(source: &ArtifactSource, key: &str) -> bool {
+    if key.is_empty() {
+        return !source.cache_scope_changed;
+    }
+    key == archive_source_key(source)
 }
 
 pub(super) fn release_cache_path(config_root: &Path) -> PathBuf {
@@ -75,6 +167,8 @@ pub(super) fn store_release_cache(
     }
     let incoming = page.items.iter().cloned().map(|mut item| {
         item.download_url.clear();
+        item.local_dir.clear();
+        item.local_archive.clear();
         item
     });
     if page.page <= 1 {
@@ -198,7 +292,7 @@ pub(super) fn local_bundle_dirs(config_root: &Path, source: &ArtifactSource) -> 
     if let Ok(entries) = fs::read_dir(config_root.join("bundles").join(&source.id)) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if !entry.file_name().to_string_lossy().starts_with('.') && path.is_dir() {
                 dirs.push(path);
             }
         }
@@ -211,6 +305,51 @@ pub(super) fn local_bundle_dirs(config_root: &Path, source: &ArtifactSource) -> 
         }
     }
     dirs
+}
+
+/// 制品源目录下已下载的原始交付包。
+pub(super) fn local_bundle_archives(config_root: &Path, source: &ArtifactSource) -> Vec<PathBuf> {
+    let mut archives = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(config_root.join("bundles").join(&source.id)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.starts_with('.') && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                if name.ends_with(".tgz") {
+                    archives.insert(entry.path());
+                } else if let Some(version) = name.strip_suffix(".meta.json") {
+                    archives.insert(entry.path().with_file_name(format!("{version}.tgz")));
+                }
+            }
+        }
+    }
+    archives.into_iter().collect()
+}
+
+/// 用原包侧车元数据拼出本机版本记录，供断网时展示已下载但尚未解压的版本。
+pub(super) fn release_from_local_archive(
+    source: &ArtifactSource,
+    archive: &Path,
+) -> Option<ArtifactRelease> {
+    let meta = crate::commands::bundle::cached_archive_metadata(archive)?;
+    let version = validate_artifact_version(&meta.version).ok()?.to_string();
+    if archive.file_stem()?.to_str()? != version {
+        return None;
+    }
+    Some(ArtifactRelease {
+        run_status: "cached".to_string(),
+        version,
+        commit: meta.commit,
+        commit_short: meta.commit_short,
+        branch: meta.branch,
+        built_at: parse_rfc3339_millis(&meta.built_at).unwrap_or_default(),
+        artifact_name: source.artifact_name.clone(),
+        size_bytes: fs::metadata(archive).map(|meta| meta.len()).unwrap_or_default(),
+        local_archive: archive.to_string_lossy().to_string(),
+        ..Default::default()
+    })
 }
 
 pub(super) fn cached_release_page(
@@ -239,27 +378,17 @@ pub(super) fn cached_release_page(
         }
     }
 
-    for item in &mut items {
-        let local_dir = item.local_dir.trim();
-        if !local_dir.is_empty() && !bundle_has_version(Path::new(local_dir), &item.version) {
-            item.local_dir.clear();
-        }
-        if item.local_dir.is_empty() {
-            if let Some(dir) = cached_bundle_dir(config_root, source, item) {
-                item.local_dir = dir.to_string_lossy().to_string();
-            }
-        }
-    }
-
-    for local in local_bundle_dirs(config_root, source)
-        .iter()
-        .filter_map(|dir| release_from_local_bundle(source, dir))
-    {
+    let local_releases = local_bundle_dirs(config_root, source)
+        .into_iter()
+        .filter_map(|dir| release_from_local_bundle(source, &dir))
+        .chain(
+            local_bundle_archives(config_root, source)
+                .into_iter()
+                .filter_map(|archive| release_from_local_archive(source, &archive)),
+        );
+    for local in local_releases {
         match items.iter_mut().find(|item| item.version == local.version) {
             Some(existing) => {
-                if existing.local_dir.is_empty() {
-                    existing.local_dir = local.local_dir;
-                }
                 if existing.commit.is_empty() {
                     existing.commit = local.commit;
                 }
@@ -279,6 +408,13 @@ pub(super) fn cached_release_page(
             None => items.push(local),
         }
     }
+
+    for item in &mut items {
+        attach_local_bundle(config_root, source, item);
+    }
+    items.retain(|item| {
+        item.run_status != "cached" || !item.local_dir.is_empty() || !item.local_archive.is_empty()
+    });
 
     items.sort_by(|left, right| {
         right
@@ -300,7 +436,11 @@ pub(super) fn attach_local_bundle(
     source: &ArtifactSource,
     release: &mut ArtifactRelease,
 ) {
-    if let Some(dir) = cached_bundle_dir(config_root, source, release) {
-        release.local_dir = dir.to_string_lossy().to_string();
-    }
+    let archive = cached_bundle_archive(config_root, source, release);
+    release.local_dir = cached_bundle_dir(config_root, source, release)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    release.local_archive = archive
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
 }

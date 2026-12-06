@@ -92,7 +92,7 @@ import {
   selectLocalPath as open
 } from '../../../api/tauri.js';
 import { applyProjectBundle } from '../../connections/state.js';
-import { releaseKey } from '../domain/releases.js';
+import { isDownloaded, localPath, releaseKey } from '../domain/releases.js';
 import { artifactFailureText } from '../domain/errors.js';
 import { prepareActionHint, prepareActionLabel, sizeLabel, versionLabel } from '../domain/bundle-selection.js';
 import WizardLocalPickerPanel from './WizardLocalPickerPanel.vue';
@@ -158,14 +158,31 @@ function choose(next) {
   });
 }
 
-function applyPreset(preset) {
+async function applyPreset(preset) {
   const path = String(preset?.dir || '').trim();
-  if (!path) return;
+  const version = String(preset?.version || '').trim();
+  const presetSourceId = String(preset?.sourceId || '').trim();
+  if (path) {
+    choose({
+      kind: 'directory',
+      label: preset.label || versionLabel(preset.version),
+      version,
+      path
+    });
+    return;
+  }
+  if (!presetSourceId || !version) return;
+  if (sourceId.value !== presetSourceId) {
+    sourceId.value = presetSourceId;
+    await nextTick();
+  }
   choose({
-    kind: 'directory',
-    label: preset.label || versionLabel(preset.version),
-    version: preset.version || '',
-    path
+    kind: 'downloaded-version',
+    sourceId: presetSourceId,
+    label: preset.label || versionLabel(version),
+    version,
+    path: preset.path || '',
+    archive: Boolean(preset.archive)
   });
 }
 
@@ -191,13 +208,14 @@ async function refreshSources() {
 
 function chooseDownloaded() {
   const source = selectedSource.value;
-  if (controlsDisabled.value || !source?.lastBundleDir) return;
+  if (controlsDisabled.value || !source?.lastVersion) return;
   choose({
     kind: 'downloaded',
     sourceId: source.id,
     label: `${source.name}（已下载）`,
     version: source.lastVersion,
-    path: source.lastBundleDir
+    path: source.lastBundleDir || source.lastBundleArchive || '',
+    archive: !source.lastBundleDir && Boolean(source.lastBundleArchive)
   });
 }
 
@@ -218,13 +236,7 @@ async function checkLatest() {
 function chooseRelease() {
   const source = selectedSource.value;
   if (controlsDisabled.value || !source || !release.value) return;
-  choose({
-    kind: 'release',
-    sourceId: source.id,
-    label: `${source.name}（${versionLabel(release.value.version)}）`,
-    version: release.value.version,
-    release: release.value
-  });
+  chooseVersion(release.value);
 }
 
 async function toggleVersions() {
@@ -266,13 +278,14 @@ function chooseVersion(item) {
   const source = selectedSource.value;
   if (controlsDisabled.value || !source || !item) return;
   const version = String(item.version || '').trim();
-  if (item.localDir && version) {
+  if (isDownloaded(item) && version) {
     choose({
       kind: 'downloaded-version',
       sourceId: source.id,
       label: `${source.name}（${versionLabel(version)}）`,
       version,
-      path: item.localDir
+      path: localPath(item),
+      archive: !item.localDir && Boolean(item.localArchive)
     });
     return;
   }
@@ -322,9 +335,9 @@ function updateProgress(event) {
     progress.total = total;
     progress.percent = total > 0 ? Math.min(98, Math.round(downloaded / total * 98)) : 0;
     progress.stage = total > 0 ? `正在下载：${sizeLabel(downloaded)} / ${sizeLabel(total)}` : `正在下载：${sizeLabel(downloaded)}`;
-  } else if (event.stage === 'extract') {
+  } else if (event.stage === 'verify') {
     progress.percent = 99;
-    progress.stage = '正在解压并校验交付包';
+    progress.stage = '正在校验压缩包';
   }
 }
 
@@ -336,10 +349,22 @@ async function prepare() {
   preparedBundle.value = null;
   emit('selected', null);
   Object.assign(progress, { percent: 0, total: 0, stage: `正在${preparationLabel.value}` });
+  let action = preparationLabel.value;
   try {
     let bundle;
     if (selected.kind === 'release') {
-      bundle = await downloadArtifact(selected.sourceId, selected.release, updateProgress);
+      const downloaded = await downloadArtifact(selected.sourceId, selected.release, updateProgress);
+      candidate.value = {
+        kind: 'downloaded-version',
+        sourceId: selected.sourceId,
+        label: selected.label,
+        version: downloaded.version,
+        path: downloaded.archive,
+        archive: true
+      };
+      action = preparationLabel.value;
+      progress.stage = '正在解压并校验交付包';
+      bundle = await openArtifactBundleVersion(selected.sourceId, downloaded.version);
     } else if (selected.kind === 'downloaded-version') {
       bundle = await openArtifactBundleVersion(selected.sourceId, selected.version);
     } else if (selected.kind === 'downloaded') {
@@ -348,11 +373,6 @@ async function prepare() {
       bundle = await prepareLocalArtifactBundle(selected.path);
     }
     if (!bundle?.dir) throw new Error('交付包目录不存在');
-    // Every source goes through the same installation checks before it becomes usable.
-    if (selected.kind === 'release' || selected.kind === 'downloaded' || selected.kind === 'downloaded-version') {
-      const validated = await prepareLocalArtifactBundle(bundle.dir);
-      bundle = { ...bundle, ...validated };
-    }
     preparedBundle.value = bundle;
     await applyProjectBundle(bundle.dir, bundle.version);
     Object.assign(progress, { percent: 100, stage: '校验完成' });
@@ -364,7 +384,7 @@ async function prepare() {
     }
   } catch (error) {
     progress.stage = '';
-    errorMessage.value = artifactFailureText(error, preparationLabel.value);
+    errorMessage.value = artifactFailureText(error, action);
   } finally {
     operation.value = '';
   }
@@ -374,7 +394,7 @@ defineExpose({ clearSelection, refreshSources });
 onMounted(async () => {
   await refreshSources();
   await nextTick();
-  applyPreset(initialPreset);
+  await applyPreset(initialPreset);
 });
 </script>
 

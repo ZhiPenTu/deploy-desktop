@@ -29,8 +29,8 @@
       <el-progress
         v-if="downloading || progress.percent > 0"
         :percentage="progress.percent"
-        :striped="progress.phase === 'extract'"
-        :striped-flow="progress.phase === 'extract'"
+        :striped="progress.phase === 'verify'"
+        :striped-flow="progress.phase === 'verify'"
         :status="progress.percent >= 100 ? 'success' : undefined"
       />
       <p v-if="progress.stage" class="field-hint">{{ progress.stage }}</p>
@@ -44,8 +44,8 @@
 
       <el-alert
         v-if="bundle"
-        :title="`已解包到 ${bundle.dir}`"
-        :description="`版本 ${bundle.version || '-'}，共 ${bundle.files} 个文件，交付包校验通过`"
+        :title="`已下载到 ${bundle.archive}`"
+        :description="`版本 ${bundle.version || '-'}，${artifactSizeText(bundle.sizeBytes)}，部署时会解压并校验`"
         type="success"
         :closable="false"
         show-icon
@@ -67,7 +67,7 @@
 
 <script setup>
 import { computed } from 'vue';
-import { artifactSizeText, artifactTimeText, versionText } from '../domain/releases.js';
+import { artifactSizeText, artifactTimeText, isDownloaded, versionText } from '../domain/releases.js';
 
 const props = defineProps({
   visible: { type: Boolean, default: false },
@@ -85,8 +85,8 @@ const title = computed(() =>
 );
 
 const buttonText = computed(() => {
-  if (props.downloading) return '正在下载并解包';
-  return props.release && props.release.localDir ? '重新下载并解包' : '下载并解包';
+  if (props.downloading) return '正在下载';
+  return isDownloaded(props.release) ? '重新下载' : '下载';
 });
 
 function onVisibleChange(value) {

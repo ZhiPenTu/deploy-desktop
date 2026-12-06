@@ -7,6 +7,7 @@ use tauri::Manager;
 use commands::{
     artifact::*,
     connections::*,
+    deployment_backup::*,
     deployment_review::*,
     deployment_images::*,
     deployment_image_bindings::*,
@@ -26,6 +27,8 @@ use commands::{
     remote_ssh::*,
     remote_update::*,
     updater::*,
+    usb_media::*,
+    version_deploy::*,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -72,6 +75,14 @@ pub fn run() {
             prepare_local_deployment_images,
             register_deployment_image_bindings,
             update_local_deployment,
+            deploy_local_version,
+            deploy_remote_version,
+            inspect_deployment_transaction,
+            recover_deployment_transaction,
+            inspect_deployment_backups,
+            clean_deployment_backups,
+            inspect_remote_deployment_backups,
+            clean_remote_deployment_backups,
             inspect_bundle_plan,
             inspect_bundle_config,
             install_bundle,
@@ -143,6 +154,11 @@ pub fn run() {
             clear_runtime_logs,
             open_runtime_log_dir,
             log_client_event,
+            scan_usb_media,
+            list_local_artifact_bundles,
+            verify_usb_entry,
+            export_usb_media,
+            import_usb_image,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

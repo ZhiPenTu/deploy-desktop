@@ -4,7 +4,11 @@
       <div>
         <h3>核对目标环境</h3>
         <p class="desc">
-          检查目标机器是否已有部署、所需镜像和制品文件；缺什么就在这里补齐，再进入部署。
+          {{
+            embedded
+              ? '部署前核对目标环境。有阻断项时先处理，其余信息仅作确认。'
+              : '检查目标机器是否已有部署、所需镜像和制品文件；缺什么就在这里补齐，再进入部署。'
+          }}
         </p>
       </div>
       <el-button :loading="checkingReview" :disabled="busy" @click="emit('recheck')">
@@ -12,7 +16,13 @@
       </el-button>
     </div>
     <el-alert v-if="reviewError" :title="reviewError" type="error" :closable="false" show-icon />
-    <el-alert v-if="imageResult" :title="imageResult" type="success" :closable="false" show-icon />
+    <el-alert
+      v-if="imageResult && !embedded"
+      :title="imageResult"
+      type="success"
+      :closable="false"
+      show-icon
+    />
     <el-collapse v-if="imageDiagnostics" class="image-diagnostics">
       <el-collapse-item title="查看镜像处理详情" name="images">
         <pre>{{ imageDiagnostics }}</pre>
@@ -36,10 +46,30 @@
       </div>
       <el-alert
         v-if="review.hasDeployment && review.composeChanged"
-        title="配置有变化，可继续选择更新内容；仅勾选“部署配置”时才会替换配置文件。"
+        title="配置有变化。完整版本部署会替换全部部署配置，并在失败时恢复上一版本。"
         type="info"
         :closable="false"
         show-icon
+      />
+      <el-alert
+        v-if="review.projectChanged"
+        :title="`本次部署会切换 Compose 项目：${review.currentProjectName} -> ${review.projectName}`"
+        type="warning"
+        :closable="false"
+        show-icon
+      >
+        <p>
+          新版本使用自己的数据卷；新项目数据卷不存在时会从空白数据库开始。旧项目数据卷会保留，但不会自动迁移。需要旧数据时请先备份或迁移。
+        </p>
+      </el-alert>
+      <el-alert
+        v-for="warning in review.warnings || []"
+        :key="warning"
+        :title="safeText(warning)"
+        type="info"
+        :closable="false"
+        show-icon
+        class="review-warning"
       />
       <el-tabs :model-value="reviewTab" @update:model-value="(value) => emit('update:review-tab', value)">
         <el-tab-pane label="服务清单比对" name="services">
@@ -117,17 +147,17 @@
               </template>
             </el-table-column>
           </el-table>
-          <div v-if="artifactFixableCount || artifactBlockedCount" class="input-row wrap artifact-actions">
+          <div v-if="artifactFixableCount" class="input-row wrap artifact-actions">
             <el-button
               v-if="artifactFixableCount"
               type="primary"
               :disabled="busy || !review.ready"
               @click="emit('next')"
             >
-              下一步：选择并写入制品
+              下一步：部署完整版本
             </el-button>
             <p class="field-hint">
-              下一步会写入所选组件；缺失、不一致或无法核对的路径会随组件整体替换。
+              下一步会写入交付包声明的全部受管文件；缺失、不一致或无法核对的路径会随部署一并替换。
             </p>
           </div>
         </el-tab-pane>
@@ -328,7 +358,7 @@
           {{ imageNextBlockedReason }}
         </p>
         <el-button type="primary" :disabled="busy || !review?.ready" @click="emit('next')">
-          下一步：选择更新
+          下一步：部署版本
           <el-icon class="el-icon--right"><ArrowRight /></el-icon>
         </el-button>
       </div>
@@ -357,6 +387,7 @@ import { formatSize } from '../../../shared/format.js';
 import { safeText } from '../domain/errors.js';
 
 const props = defineProps({
+  embedded: { type: Boolean, default: false },
   targetLabel: { type: String, default: '' },
   checkingReview: { type: Boolean, default: false },
   busy: { type: Boolean, default: false },
@@ -434,15 +465,12 @@ const artifactFixableCount = computed(
       ['missing', 'incomplete', 'unconfirmed', 'invalid'].includes(artifact.status)
     ).length
 );
-const artifactBlockedCount = computed(
-  () => 0
-);
 const artifactHint = computed(() => {
   if (!props.review?.artifacts?.length) {
     return '交付包没有声明需要写入目标目录的制品文件。';
   }
   return props.review.hasDeployment
-    ? '这里显示目标机上实际存在的制品文件；缺失或不一致的文件会在下一步增量更新时替换。'
+    ? '这里显示目标机上实际存在的制品文件；下一步会部署完整版本，全部受管文件以交付包为准。'
     : '首次部署会在下一步把这些制品文件写入目标目录。';
 });
 const prepareButtonText = computed(() => {
@@ -573,6 +601,9 @@ h4 {
   margin: 0 0 12px;
 }
 .artifact-alert {
+  margin-bottom: 12px;
+}
+.review-warning {
   margin-bottom: 12px;
 }
 .digest-alert {

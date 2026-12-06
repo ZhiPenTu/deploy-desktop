@@ -35,7 +35,7 @@
     </p>
     <div v-if="selectedSource" class="source-actions">
       <el-button
-        :disabled="controlsDisabled || !selectedSource.lastBundleDir"
+        :disabled="controlsDisabled || !hasDownloaded"
         @click="emit('choose-downloaded')"
       >
         使用已下载包{{ selectedSource.lastVersion && selectedSource.lastVersion !== 'manual' ? `（${selectedSource.lastVersion}）` : '' }}
@@ -54,7 +54,7 @@
       >
         {{ versionsVisible ? '收起版本列表' : '选择版本' }}
       </el-button>
-      <span v-if="!selectedSource.lastBundleDir" class="field-hint">该制品源尚无已下载的交付包</span>
+      <span v-if="!hasDownloaded" class="field-hint">该制品源尚无已下载的交付包</span>
     </div>
 
     <div v-if="versionsVisible" class="version-list">
@@ -66,7 +66,7 @@
           <div class="summary-line">
             <strong>{{ versionLabel(item.version) }}</strong>
             <el-tag v-if="item.commitShort" size="small" type="info" effect="plain">{{ item.commitShort }}</el-tag>
-            <el-tag v-if="item.localDir" size="small" type="success" effect="plain">已下载</el-tag>
+            <el-tag v-if="isDownloaded(item)" size="small" type="success" effect="plain">已下载</el-tag>
           </div>
           <p class="field-hint">
             构建时间：{{ timeLabel(item.builtAt) }}
@@ -79,7 +79,7 @@
           :disabled="controlsDisabled || isChosen(item)"
           @click="emit('choose-version', item)"
         >
-          {{ isChosen(item) ? '已选择' : item.localDir ? '使用此版本' : '下载此版本' }}
+          {{ isChosen(item) ? '已选择' : isDownloaded(item) ? '使用此版本' : '下载此版本' }}
         </el-button>
       </div>
       <el-button
@@ -112,8 +112,9 @@
 </template>
 
 <script setup>
+import { computed } from 'vue';
 import { Refresh } from '@element-plus/icons-vue';
-import { releaseKey } from '../domain/releases.js';
+import { isDownloaded, releaseKey } from '../domain/releases.js';
 import { isChosenVersion, sizeLabel, timeLabel, versionLabel } from '../domain/bundle-selection.js';
 
 const props = defineProps({
@@ -146,6 +147,10 @@ const emit = defineEmits([
 function isChosen(item) {
   return isChosenVersion(props.candidate, props.sourceId, item);
 }
+
+const hasDownloaded = computed(
+  () => Boolean(props.selectedSource?.lastBundleDir || props.selectedSource?.lastBundleArchive)
+);
 </script>
 
 <style scoped>

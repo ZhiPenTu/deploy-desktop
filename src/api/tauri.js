@@ -51,6 +51,10 @@ export {
   inspectDeploymentReview,
   updateRemoteDeployment,
   updateLocalDeployment,
+  deployLocalVersion,
+  deployRemoteVersion,
+  inspectDeploymentTransaction,
+  recoverDeploymentTransaction,
   installBundle,
   onRemoteUpdateProgress
 } from './commands/deployment.js';
@@ -98,6 +102,13 @@ export {
 } from './commands/monitoring.js';
 
 export {
+  inspectDeploymentBackups,
+  cleanDeploymentBackups,
+  inspectRemoteDeploymentBackups,
+  cleanRemoteDeploymentBackups
+} from './commands/maintenance.js';
+
+export {
   checkDockerInstallation,
   openDockerInstallation,
   checkAppUpdate,
@@ -126,3 +137,11 @@ export {
   setRuntimeLogDir,
   reportClientEvent as reportRuntimeEvent
 } from './commands/logs.js';
+
+export {
+  scanUsbMedia,
+  listLocalArtifactBundles,
+  verifyUsbEntry,
+  exportUsbMedia,
+  importUsbImage
+} from './commands/usb.js';

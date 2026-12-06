@@ -68,8 +68,8 @@
       <el-table-column label="操作" width="200">
         <template #default="{ row }">
           <el-button link @click="emit('show-detail', row)">详情</el-button>
-          <el-button v-if="!row.localDir && row.downloadUrl" link type="primary" @click="emit('download', row)">下载</el-button>
-          <el-button v-if="row.localDir && row.downloadUrl" link @click="emit('download', row)">重新下载</el-button>
+          <el-button v-if="!isDownloaded(row) && row.downloadUrl" link type="primary" @click="emit('download', row)">下载</el-button>
+          <el-button v-if="isDownloaded(row) && row.downloadUrl" link @click="emit('download', row)">重新下载</el-button>
           <el-button v-if="row.runUrl" link @click="emit('open-run', row)">运行详情</el-button>
         </template>
       </el-table-column>
@@ -100,6 +100,7 @@ import { Box, Refresh } from '@element-plus/icons-vue';
 import {
   artifactSizeText,
   artifactTimeText,
+  isDownloaded,
   releaseKey,
   versionText
 } from '../domain/releases.js';

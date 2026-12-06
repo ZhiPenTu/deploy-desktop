@@ -15,6 +15,8 @@ pub const API_VERSION: &str = "deploy.desktop/bundle/v2";
 pub const KIND: &str = "DeploymentBundle";
 pub const IMAGE_COMPONENT: &str = "image";
 const IGNORED_FILE: &str = ".DS_Store";
+/// 流式读取包内 `bundle.json` 时的上限，只为元数据展示服务。
+const MAX_ARCHIVE_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -69,7 +71,25 @@ pub struct RuntimeSpec {
     #[serde(default)]
     pub services: Vec<ServiceSpec>,
     #[serde(default)]
+    pub data: Option<RuntimeDataSpec>,
+    #[serde(default)]
     pub database: Option<DatabaseSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceRole {
+    App,
+    Data,
+}
+
+impl ServiceRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ServiceRole::App => "app",
+            ServiceRole::Data => "data",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -78,6 +98,8 @@ pub struct ServiceSpec {
     pub key: String,
     pub label: String,
     #[serde(default)]
+    pub role: Option<ServiceRole>,
+    #[serde(default)]
     pub port: Option<u16>,
     #[serde(default)]
     pub protocol: String,
@@ -85,6 +107,38 @@ pub struct ServiceSpec {
     pub description: String,
     #[serde(default)]
     pub container: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeDataSpec {
+    #[serde(default)]
+    pub volumes: Vec<DataVolumeSpec>,
+    #[serde(default)]
+    pub paths: Vec<DataPathSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DataVolumeSpec {
+    pub name: String,
+    pub service: String,
+    pub image: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DataPathMode {
+    Preserve,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DataPathSpec {
+    pub path: String,
+    pub mode: DataPathMode,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -214,7 +268,36 @@ pub struct DeployedRecord {
     pub product: String,
     pub version: String,
     pub installed_at: String,
+    #[serde(default)]
     pub artifacts: Vec<DeployedArtifact>,
+    #[serde(default)]
+    pub images: Vec<DeployedImage>,
+    #[serde(default)]
+    pub compose_files: Vec<DeployedComposeFile>,
+    #[serde(default)]
+    pub effective_compose: String,
+    #[serde(default)]
+    pub env_sha256: String,
+    #[serde(default)]
+    pub data_volumes: Vec<String>,
+    #[serde(default)]
+    pub transaction_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployedImage {
+    pub reference: String,
+    pub image_id: String,
+    #[serde(default)]
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployedComposeFile {
+    pub path: String,
+    pub sha256: String,
 }
 
 pub const DEPLOYED_RECORD_DIR: &str = ".deploy-desktop";
@@ -431,8 +514,26 @@ impl Bundle {
     }
 
     pub fn deployed_record(&self, project_id: &str) -> DeployedRecord {
+        let compose_files = [self.descriptor.runtime.compose.trim(), self.effective_compose()]
+            .into_iter()
+            .filter(|source| !source.is_empty())
+            .filter_map(|source| {
+                let artifact = self.artifact_for_source(source)?;
+                let digest = self
+                    .descriptor
+                    .files
+                    .iter()
+                    .find(|file| file.path.trim() == source)
+                    .map(|file| file.sha256.to_ascii_lowercase())
+                    .unwrap_or_default();
+                Some(DeployedComposeFile {
+                    path: artifact.path.clone(),
+                    sha256: digest,
+                })
+            })
+            .collect();
         DeployedRecord {
-            schema_version: 1,
+            schema_version: 2,
             project_id: project_id.to_string(),
             product: self.product().to_string(),
             version: self.version().to_string(),
@@ -448,7 +549,89 @@ impl Bundle {
                     kind: artifact.kind.as_str().to_string(),
                 })
                 .collect(),
+            images: Vec::new(),
+            compose_files,
+            effective_compose: self.artifact_for_source(self.effective_compose())
+                .map(|artifact| match artifact.root {
+                    ArtifactRoot::Install => artifact.path.clone(),
+                    ArtifactRoot::Deploy => {
+                        let deploy = self.deploy_source_rel();
+                        if deploy.is_empty() { artifact.path.clone() } else { format!("{deploy}/{}", artifact.path) }
+                    }
+                }).unwrap_or_default(),
+            env_sha256: String::new(),
+            data_volumes: self
+                .descriptor
+                .runtime
+                .data
+                .as_ref()
+                .map(|data| data.volumes.iter().map(|volume| volume.name.clone()).collect())
+                .unwrap_or_default(),
+            transaction_id: None,
         }
+    }
+
+    /// 完整版本部署必须能判断服务角色、持久数据卷与宿主保留目录。
+    /// 旧交付包仍可被兼容命令加载，但不能进入完整版本部署事务。
+    pub fn ensure_full_deploy_metadata(&self) -> Result<(), String> {
+        let runtime = &self.descriptor.runtime;
+        for source in [runtime.compose.trim(), self.effective_compose()] {
+            if source.is_empty() {
+                continue;
+            }
+            let artifact = self.artifact_for_source(source).ok_or_else(|| {
+                format!("交付包未声明 Compose 清单 {source} 对应的部署产物，请重新构建制品")
+            })?;
+            if !matches!(artifact.root, ArtifactRoot::Deploy) {
+                return Err(
+                    "完整版本部署要求 Compose 清单部署在 Compose 目录（deploy 根），请重新构建制品"
+                        .to_string(),
+                );
+            }
+        }
+        let missing_roles: Vec<&str> = runtime
+            .services
+            .iter()
+            .filter(|service| service.role.is_none())
+            .map(|service| service.key.as_str())
+            .collect();
+        if !missing_roles.is_empty() {
+            return Err(format!(
+                "交付包未声明服务角色：{}。完整版本部署无法判断应用与数据服务，请重新构建制品",
+                missing_roles.join("、")
+            ));
+        }
+        if runtime.services.iter().any(|service| service.key.eq_ignore_ascii_case("frontend") && service.port.is_none()) {
+            return Err("网页服务未声明 HTTP 端口，无法验证完整版本就绪".to_string());
+        }
+        let data = runtime.data.as_ref().ok_or_else(|| {
+            "交付包未声明持久数据卷，无法保证部署失败后恢复数据。请重新构建制品".to_string()
+        })?;
+        for service in &runtime.services {
+            if service.role == Some(ServiceRole::Data)
+                && !data.volumes.iter().any(|volume| volume.service == service.key)
+            {
+                return Err(format!("数据服务 {} 未声明可冷备的持久数据卷", service.key));
+            }
+        }
+        if let Some(database) = &runtime.database {
+            if !runtime.services.iter().any(|service| {
+                service.key == database.service_key && service.role == Some(ServiceRole::Data)
+            }) {
+                return Err(format!("数据库服务 {} 必须声明为数据服务", database.service_key));
+            }
+            if !data
+                .volumes
+                .iter()
+                .any(|volume| volume.service.trim() == database.service_key.trim())
+            {
+                return Err(format!(
+                    "交付包未声明数据库服务 {} 的持久数据卷，无法安全部署",
+                    database.service_key
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn ensure_tool_version(&self, tool_version: &str) -> Result<(), String> {
@@ -513,6 +696,58 @@ impl Bundle {
                 return Err(format!("交付包服务 {key} 缺少显示名称，请重新构建制品"));
             }
         }
+        let mut data_volume_names: BTreeSet<&str> = BTreeSet::new();
+        if let Some(data) = &runtime.data {
+            for volume in &data.volumes {
+                let name = volume.name.trim();
+                if name.is_empty()
+                    || name.contains(['/', '\\', '\n', '\r', '\0', ' '])
+                    || name == "."
+                    || name == ".."
+                {
+                    return Err("交付包声明的数据卷名称无效，请重新构建制品".to_string());
+                }
+                if !data_volume_names.insert(name) {
+                    return Err(format!("交付包重复声明数据卷 {name}，请重新构建制品"));
+                }
+                if !service_keys.contains(volume.service.trim()) {
+                    return Err(format!(
+                        "交付包数据卷 {name} 引用了未声明的服务 {}，请重新构建制品",
+                        volume.service
+                    ));
+                }
+                if volume.image.trim().is_empty()
+                    || !descriptor
+                        .images
+                        .iter()
+                        .any(|image| image.name.trim() == volume.image.trim())
+                {
+                    return Err(format!(
+                        "交付包数据卷 {name} 未引用已声明的备份镜像，请重新构建制品"
+                    ));
+                }
+            }
+            if runtime.database.is_some()
+                && !data.volumes.iter().any(|volume| {
+                    runtime
+                        .database
+                        .as_ref()
+                        .map(|database| volume.service.trim() == database.service_key.trim())
+                        .unwrap_or(false)
+                })
+            {
+                return Err(
+                    "交付包声明了数据库，但未声明数据库服务的持久数据卷，请重新构建制品"
+                        .to_string(),
+                );
+            }
+            for path in &data.paths {
+                let path = safe_relative(&path.path, "保留数据目录")?;
+                if is_internal_deploy_path(&path) {
+                    return Err("保留数据目录不能使用部署事务内部路径，请重新构建制品".to_string());
+                }
+            }
+        }
         if let Some(database) = &runtime.database {
             if database.service_key.trim().is_empty() || database.client.trim().is_empty() {
                 return Err("交付包的数据库声明不完整，请重新构建制品".to_string());
@@ -562,6 +797,35 @@ impl Bundle {
             }
             if !targets.insert((artifact.root.as_str().to_string(), target.clone())) {
                 return Err(format!("交付包重复声明部署位置 {target}，请重新构建制品"));
+            }
+            let install_relative = match artifact.root {
+                ArtifactRoot::Install => target.clone(),
+                ArtifactRoot::Deploy => {
+                    let deploy_rel = self.deploy_source_rel();
+                    if deploy_rel.is_empty() {
+                        target.clone()
+                    } else {
+                        format!("{deploy_rel}/{target}")
+                    }
+                }
+            };
+            if is_internal_deploy_path(&install_relative) {
+                return Err(format!(
+                    "产物 {key} 不能写入部署事务内部路径，请重新构建制品"
+                ));
+            }
+            if let Some(data) = &runtime.data {
+                for preserved in &data.paths {
+                    let preserved = preserved.path.trim().replace('\\', "/");
+                    if install_relative == preserved
+                        || install_relative.starts_with(&format!("{preserved}/"))
+                        || preserved.starts_with(&format!("{install_relative}/"))
+                    {
+                        return Err(format!(
+                            "产物 {key} 会覆盖保留数据目录 {preserved}，请重新构建制品"
+                        ));
+                    }
+                }
             }
             let owned: Vec<String> = match artifact.kind {
                 ArtifactKind::File => {
@@ -709,6 +973,78 @@ impl Bundle {
     }
 }
 
+/// 只读压缩包根目录的 `bundle.json` 元数据，不解压落盘。
+///
+/// 下载完成后的状态展示与 USB 中转列表只需要名称、版本与提交信息，
+/// 这里流式读到 `bundle.json` 就停止，避免为读元数据把整包写进磁盘。
+pub fn archive_metadata(archive: &Path) -> Option<BundleMetadata> {
+    let file = fs::File::open(archive).ok()?;
+    let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
+    for entry in tar.entries().ok()? {
+        let mut entry = entry.ok()?;
+        let kind = entry.header().entry_type();
+        if !kind.is_file() && !kind.is_contiguous() {
+            continue;
+        }
+        let path_bytes = entry.path_bytes();
+        let parts = path_bytes
+            .split(|byte| *byte == b'/')
+            .filter(|part| !part.is_empty() && *part != b".");
+        if path_bytes.starts_with(b"/") || !parts.eq([b"bundle.json".as_slice()]) {
+            continue;
+        }
+        let mut content = String::new();
+        entry
+            .by_ref()
+            .take(MAX_ARCHIVE_METADATA_BYTES + 1)
+            .read_to_string(&mut content)
+            .ok()?;
+        if content.len() as u64 > MAX_ARCHIVE_METADATA_BYTES {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+        let metadata: BundleMetadata = serde_json::from_value(value.get("metadata")?.clone()).ok()?;
+        return (!metadata.product.trim().is_empty()).then_some(metadata);
+    }
+    None
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ArchiveIndex {
+    pub metadata: BundleMetadata,
+    pub sha256: String,
+    #[serde(default)]
+    pub source_key: String,
+}
+
+pub(crate) fn read_archive_index(archive: &Path) -> Option<ArchiveIndex> {
+    let content = fs::read_to_string(archive.with_extension("meta.json")).ok()?;
+    let index = serde_json::from_str::<ArchiveIndex>(&content)
+        .and_then(|index| {
+            if is_sha256(&index.sha256) {
+                Ok(index)
+            } else {
+                Err(serde::de::Error::custom("invalid archive SHA-256"))
+            }
+        })
+        .or_else(|_| {
+            serde_json::from_str::<BundleMetadata>(&content).map(|metadata| ArchiveIndex {
+                metadata,
+                sha256: String::new(),
+                source_key: String::new(),
+            })
+        })
+        .ok()?;
+    let metadata = &index.metadata;
+    (!metadata.product.trim().is_empty() && !metadata.version.trim().is_empty()).then_some(index)
+}
+
+pub fn cached_archive_metadata(archive: &Path) -> Option<BundleMetadata> {
+    read_archive_index(archive)
+        .map(|index| index.metadata)
+        .or_else(|| archive_metadata(archive))
+}
+
 fn collect_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, u64>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|_| "无法读取交付包内容，请重新下载制品".to_string())?;
     for entry in entries.flatten() {
@@ -753,6 +1089,36 @@ pub fn safe_relative(value: &str, label: &str) -> Result<String, String> {
         Err(RelativeIssue::Absolute) => Err(format!("{label}不能是绝对路径：{text}")),
         Err(RelativeIssue::NonPlain) => Err(format!("{label}包含不合法路径：{text}")),
     }
+}
+
+pub fn is_internal_deploy_path(value: &str) -> bool {
+    let normalized = value.trim().replace('\\', "/");
+    let first = normalized.split('/').next().unwrap_or_default();
+    let alias = first
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(|ch: char| ch == '.' || ch == ' ');
+    if alias.eq_ignore_ascii_case(DEPLOYED_RECORD_DIR) {
+        return true;
+    }
+    // Windows 8.3 短名（例如 `.DEPL~1`）可能指向同名目录，同样按内部目录处理。
+    is_dos_short_name(alias)
+}
+
+fn is_dos_short_name(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('.') else {
+        return false;
+    };
+    let Some((head, tail)) = rest.split_once('~') else {
+        return false;
+    };
+    !head.is_empty()
+        && head.len() <= 6
+        && head.chars().all(|ch| ch.is_ascii_alphanumeric())
+        && !tail.is_empty()
+        && tail.len() <= 3
+        && tail.chars().all(|ch| ch.is_ascii_digit())
 }
 
 pub fn ensure_within(base: &Path, target: &Path, label: &str) -> Result<(), String> {
@@ -824,6 +1190,20 @@ pub fn read_deployed_record(install_dir: &Path) -> Option<DeployedRecord> {
     let path = install_dir.join(DEPLOYED_RECORD_DIR).join(DEPLOYED_RECORD_FILE);
     let text = fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+pub fn read_deployed_record_strict(
+    install_dir: &Path,
+) -> Result<Option<DeployedRecord>, String> {
+    let path = install_dir.join(DEPLOYED_RECORD_DIR).join(DEPLOYED_RECORD_FILE);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("无法读取上一版本部署记录：{error}")),
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|_| "上一版本部署记录格式无效，请确认旧部署状态后再部署".to_string())
 }
 
 fn chrono_like_now() -> String {
@@ -900,6 +1280,23 @@ mod tests {
         let path = root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn internal_deploy_path_detection_covers_case_and_windows_aliases() {
+        for path in [
+            ".deploy-desktop",
+            ".DEPLOY-DESKTOP/deployed.json",
+            ".deploy-desktop./transactions",
+            ".deploy-desktop /transactions",
+            ".deploy-desktop:stream",
+            ".deploy-desktop\\transactions",
+            ".DEPL~1/transactions",
+        ] {
+            assert!(is_internal_deploy_path(path), "{path}");
+        }
+        assert!(!is_internal_deploy_path("site/.deploy-desktop"));
+        assert!(!is_internal_deploy_path("deploy/readme.md"));
     }
 
     /// 按目录实际内容计算 files[]，测试只需要声明产物与组件。
@@ -1301,5 +1698,15 @@ mod tests {
                 case["name"]
             );
         }
+    }
+
+    #[test]
+    fn generated_bundle_contract_can_be_verified_externally() {
+        let Ok(dir) = std::env::var("DEPLOY_BUNDLE_CONTRACT_DIR") else {
+            return;
+        };
+        let bundle = Bundle::load(Path::new(&dir)).unwrap();
+        bundle.verify_payload().unwrap();
+        bundle.ensure_full_deploy_metadata().unwrap();
     }
 }

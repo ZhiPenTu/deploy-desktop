@@ -1,19 +1,24 @@
 //! 交付包下载、解包、安装与本地缓存清理。
 //!
-//! 下载内容先落临时文件，校验通过后再解包到配置目录；解包时拒绝绝对路径、
+//! 下载内容先落临时文件，校验通过后保留原包；部署准备时才解包，并拒绝绝对路径、
 //! 父目录跳转与符号链接，避免压缩包把文件写到目标目录之外。
 
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tauri::{ipc::Channel, AppHandle};
 
 use super::*;
+use crate::commands::bundle::{archive_metadata, read_archive_index, sha256_path, ArchiveIndex};
 use crate::core::backup;
 
-pub(super) const MAX_ARTIFACT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub(crate) const MAX_ARTIFACT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub(super) static BUNDLE_CACHE_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 pub(super) fn fetch_artifact_release_blocking(
     app: AppHandle,
     id: String,
@@ -337,9 +342,15 @@ pub(super) fn install_artifact_archive(
     dest: &Path,
     version: &str,
 ) -> Result<ArtifactBundle, String> {
-    let staged = dest.with_file_name(format!(".unpack-{}-{}", std::process::id(), now_millis()));
+    let staged = dest.with_file_name(format!(
+        ".unpack-{}-{}-{}",
+        std::process::id(),
+        now_millis(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
     let result = (|| {
         safe_extract(archive, &staged)?;
+        inspect_local_tree(&staged, 0)?;
         let (bundle_version, commit) = validate_layout(&staged)?;
         let files = payload_file_count(&staged);
         if bundle_version != version {
@@ -387,18 +398,16 @@ pub(super) fn download_artifact_blocking(
     id: String,
     release: ArtifactRelease,
     on_event: Channel<DownloadProgress>,
-) -> Result<ArtifactBundle, String> {
+) -> Result<ArtifactDownload, String> {
     if release.download_url.trim().is_empty() {
         return Err("下载地址为空".to_string());
     }
     let dir = config_dir(&app)?;
-    let mut sources = load_sources(&app)?;
-    let index = sources
-        .iter()
-        .position(|item| item.id == id)
+    validate_source_id(&id)?;
+    let source = load_sources(&app)?
+        .into_iter()
+        .find(|item| item.id == id)
         .ok_or_else(|| "制品源不存在".to_string())?;
-
-    let source = sources[index].clone();
     let download_url = if source.kind == "url" {
         source.download_url.trim().to_string()
     } else {
@@ -412,7 +421,9 @@ pub(super) fn download_artifact_blocking(
     }
     let safe_version = safe_version_key(&version);
 
-    let dest = dir.join("bundles").join(&id).join(&safe_version);
+    let source_dir = dir.join("bundles").join(&id);
+    fs::create_dir_all(&source_dir).map_err(|error| format!("创建交付包缓存目录失败：{error}"))?;
+    let archive = archive_path(&source_dir, &safe_version);
     log::info!(
         target: "artifact",
         "开始下载交付包：来源={id} 版本={version} 运行=#{} 预计大小={} 字节 地址={}",
@@ -421,7 +432,12 @@ pub(super) fn download_artifact_blocking(
         crate::logging::safe_url(&download_url)
     );
 
-    let temp = std::env::temp_dir().join(format!("deploy-bundle-{}-{}.tgz", id, safe_version));
+    let temp = source_dir.join(format!(
+        ".download-{}-{}-{}.tgz",
+        std::process::id(),
+        now_millis(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = on_event.send(DownloadProgress {
         stage: "download".to_string(),
         downloaded: 0,
@@ -455,43 +471,196 @@ pub(super) fn download_artifact_blocking(
     }
 
     let _ = on_event.send(DownloadProgress {
-        stage: "extract".to_string(),
+        stage: "verify".to_string(),
         downloaded: size,
         total: size,
     });
-    log::info!(target: "artifact", "开始校验并解包交付包：来源={id} 版本={version}");
-    let installed = install_artifact_archive(&temp, &dest, &version);
-    let _ = fs::remove_file(&temp);
-    let mut bundle = match installed {
-        Ok(bundle) => bundle,
-        Err(error) => {
-            log::error!(target: "artifact", "交付包校验或解包失败：来源={id} 版本={version}：{error}");
-            return Err(error);
-        }
-    };
+    log::info!(target: "artifact", "开始校验交付包压缩包：来源={id} 版本={version}");
+    let saved = (|| {
+        let index = index_downloaded_archive(&temp, &source, &version)?;
+        let _guard = BUNDLE_CACHE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        update_sources(&app, |sources| {
+            let current = current_source(sources, &source)?;
+            save_downloaded_archive(&temp, &archive, &index)?;
+            current.last_bundle_dir.clear();
+            current.last_version.clone_from(&version);
+            Ok(())
+        })
+    })();
+    if let Err(error) = saved {
+        let _ = fs::remove_file(&temp);
+        log::error!(target: "artifact", "保存交付包失败：来源={id} 版本={version}：{error}");
+        return Err(error);
+    }
+
     log::info!(
         target: "artifact",
-        "交付包已就绪：来源={id} 版本={} 目录={} 文件数={}",
-        bundle.version,
-        bundle.dir,
-        bundle.files
+        "交付包已下载：来源={id} 版本={version} 文件={} 大小={size} 字节",
+        archive.display()
     );
-    sources[index].last_version = bundle.version.clone();
-    sources[index].last_bundle_dir = dest.to_string_lossy().to_string();
-    store_sources(&app, &sources)?;
-
     let _ = on_event.send(DownloadProgress {
         stage: "done".to_string(),
         downloaded: size,
         total: size,
     });
 
-    if bundle.commit.is_empty() {
-        bundle.commit = release.commit_short;
+    Ok(ArtifactDownload {
+        archive: archive.to_string_lossy().to_string(),
+        version,
+        size_bytes: size,
+    })
+}
+
+pub(super) fn index_downloaded_archive(
+    archive: &Path,
+    source: &ArtifactSource,
+    version: &str,
+) -> Result<ArchiveIndex, String> {
+    let metadata = archive_metadata(archive)
+        .ok_or_else(|| "交付包缺少可用的描述信息，请重新下载后重试".to_string())?;
+    if metadata.version.trim() != version {
+        return Err(format!(
+            "交付包版本不匹配：选择的版本为 {version}，包内版本为 {}，请重新选择或重新构建",
+            metadata.version.trim()
+        ));
     }
-    bundle.md5 = digest;
-    bundle.size_bytes = size;
-    Ok(bundle)
+    Ok(ArchiveIndex {
+        metadata,
+        sha256: sha256_path(archive)?,
+        source_key: archive_source_key(source),
+    })
+}
+
+fn write_archive_index(archive: &Path, index: &ArchiveIndex) -> Result<(), String> {
+    let content = serde_json::to_string(index)
+        .map_err(|error| format!("生成原始交付包元数据失败：{error}"))?;
+    crate::core::atomic_file::write_text_atomic(
+        &archive.with_extension("meta.json"),
+        &content,
+        crate::core::atomic_file::FilePermission::Default,
+    )
+    .map_err(|error| format!("保存原始交付包元数据失败：{error}"))
+}
+
+pub(super) fn save_downloaded_archive(
+    temporary: &Path,
+    archive: &Path,
+    index: &ArchiveIndex,
+) -> Result<(), String> {
+    if let Err(error) = fs::remove_file(archive.with_extension("meta.json")) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("无法替换原始交付包元数据：{error}"));
+        }
+    }
+    persist_downloaded_archive(temporary, archive)?;
+    if let Err(error) = write_archive_index(archive, index) {
+        log::warn!(target: "artifact", "保存原始交付包元数据失败：{}：{error}", archive.display());
+    }
+    Ok(())
+}
+
+/// 制品源目录下的原始交付包路径。
+pub(super) fn archive_path(source_dir: &Path, safe_version: &str) -> PathBuf {
+    source_dir.join(format!("{safe_version}.tgz"))
+}
+
+pub(super) fn prepared_bundle_dir(archive: &Path, digest: &str) -> PathBuf {
+    archive.with_file_name(".prepared").join(digest)
+}
+
+/// 需要使用交付包时再解压：已有解压目录直接复用，否则从保留的原包解压并完整校验。
+pub(super) fn prepare_cached_bundle(
+    config_root: &Path,
+    source: &ArtifactSource,
+    version: &str,
+) -> Result<ArtifactBundle, String> {
+    let release = ArtifactRelease { version: version.to_string(), ..Default::default() };
+    if let Some(archive) = cached_bundle_archive(config_root, source, &release) {
+        let digest = sha256_path(&archive)?;
+        let dest = prepared_bundle_dir(&archive, &digest);
+        let index = read_archive_index(&archive);
+        if index.as_ref().is_some_and(|index| {
+            !index.sha256.is_empty() && index.sha256 != digest
+        }) {
+            return Err("原始交付包校验失败，请重新下载该版本".to_string());
+        }
+        let bundle = match validated_bundle(&dest, version) {
+            Ok(bundle) => bundle,
+            Err(_) => install_artifact_archive(&archive, &dest, version)?,
+        };
+        if index.is_none_or(|index| index.sha256.is_empty()) {
+            if let Some(metadata) = archive_metadata(&archive) {
+                let _ = write_archive_index(&archive, &ArchiveIndex {
+                    metadata,
+                    sha256: digest,
+                    source_key: archive_source_key(source),
+                });
+            }
+        }
+        return Ok(bundle);
+    }
+    let dir = cached_bundle_dir(config_root, source, &release)
+        .ok_or_else(|| format!("版本 {version} 尚未下载到本机"))?;
+    validated_bundle(&dir, version)
+}
+
+fn validated_bundle(dir: &Path, version: &str) -> Result<ArtifactBundle, String> {
+    if !dir.is_dir() {
+        return Err("本地交付包目录不存在".to_string());
+    }
+    inspect_local_tree(dir, 0)?;
+    let (bundle_version, commit) = validate_layout(dir)?;
+    if bundle_version != version {
+        return Err("本地交付包版本与所选版本不一致，请重新下载该版本".to_string());
+    }
+    Ok(ArtifactBundle {
+        dir: dir.to_string_lossy().to_string(),
+        version: bundle_version,
+        commit,
+        md5: String::new(),
+        size_bytes: 0,
+        files: payload_file_count(dir),
+    })
+}
+
+/// 把下载文件改名到同目录的稳定文件名；Windows 上目标已存在时先换出旧文件，
+/// 新文件保存失败则恢复旧文件，避免重下一次损坏的包后丢失上一次可用原包。
+fn persist_downloaded_archive(temporary: &Path, target: &Path) -> Result<(), String> {
+    let Err(error) = fs::rename(temporary, target) else {
+        return Ok(());
+    };
+    if !fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(format!("保存原始交付包失败：{error}"));
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("archive");
+    let backup = target.with_file_name(format!(
+        ".{file_name}.previous-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    fs::rename(target, &backup)
+        .map_err(|error| format!("保留已有原始交付包失败：{error}"))?;
+    match fs::rename(temporary, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(error) => {
+            let restore = fs::rename(&backup, target);
+            match restore {
+                Ok(()) => Err(format!("保存原始交付包失败：{error}")),
+                Err(restore_error) => Err(format!(
+                    "保存原始交付包失败：{error}；恢复旧文件失败：{restore_error}"
+                )),
+            }
+        }
+    }
 }
 
 pub(super) fn count_files(dir: &Path) -> usize {
@@ -637,24 +806,24 @@ pub(super) fn delete_local_bundle_blocking(
     app: AppHandle,
     id: String,
 ) -> Result<LocalBundleRemoval, String> {
-    let id = id.trim().to_string();
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
-        return Err("非法的制品源标识".to_string());
+    let _guard = BUNDLE_CACHE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let id = id.trim();
+    validate_source_id(id)?;
+
+    if !load_sources(&app)?.iter().any(|item| item.id == id) {
+        return Err("制品源不存在".to_string());
     }
 
-    let mut sources = load_sources(&app)?;
-    let index = sources
-        .iter()
-        .position(|item| item.id == id)
-        .ok_or_else(|| "制品源不存在".to_string())?;
-
     let config_root = config_dir(&app)?;
-    let removal = remove_bundle_tree(&config_root, &id)?;
-
-    sources[index].last_version.clear();
-    sources[index].last_bundle_dir.clear();
-    store_sources(&app, &sources)?;
-    crate::commands::projects::clear_bundle_dir(&config_root.join("bundles").join(&id));
+    let removal = remove_bundle_tree(&config_root, id)?;
+    crate::commands::projects::clear_bundle_dir(Path::new(&removal.dir));
+    update_sources(&app, |sources| {
+        if let Some(current) = sources.iter_mut().find(|item| item.id == id) {
+            current.last_version.clear();
+            current.last_bundle_dir.clear();
+        }
+        Ok(())
+    })?;
 
     Ok(removal)
 }
@@ -675,4 +844,29 @@ pub(super) fn remove_bundle_tree(
         dir: root.to_string_lossy().to_string(),
         freed_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_archive_replaces_the_previous_file() {
+        let base = std::env::temp_dir().join(format!(
+            "deploy-archive-persist-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let temporary = base.join(".download.tgz");
+        let target = base.join("1.2.3.tgz");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&temporary, b"new").unwrap();
+
+        persist_downloaded_archive(&temporary, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!temporary.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

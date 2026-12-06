@@ -3,13 +3,15 @@ import { artifactSizeText, artifactTimeText } from './releases.js';
 /** 部署向导的制品选择：准备动作文案、选中判定与展示格式。 */
 export function prepareActionLabel(candidate) {
   if (candidate?.kind === 'release') return '下载、解压并校验';
-  if (candidate?.kind === 'archive') return '解压并校验';
+  if (candidate?.kind === 'archive' || candidate?.archive) return '解压并校验';
   return '校验交付包';
 }
 
 export function prepareActionHint(candidate) {
   if (candidate?.kind === 'release') return '将下载所选版本，完成完整性校验后解压到本机。';
-  if (candidate?.kind === 'archive') return '将交付包解压到本机，并检查内容是否完整。';
+  if (candidate?.kind === 'archive' || candidate?.archive) {
+    return '将交付包解压到本机，并检查内容是否完整。';
+  }
   return '检查交付包是否完整，以及部署清单是否可用。';
 }
 
