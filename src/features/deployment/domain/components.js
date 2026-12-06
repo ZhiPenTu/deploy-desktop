@@ -3,7 +3,7 @@ export function servicesAreReady(review) {
     ? review.services.filter((service) => service.change !== 'removed')
     : [];
   const filesReady = !(review?.artifacts || []).some((artifact) =>
-    ['missing', 'invalid', 'unconfirmed'].includes(artifact.status)
+    ['missing', 'incomplete', 'invalid', 'unconfirmed'].includes(artifact.status)
   );
   return Boolean(review?.targetChecked && filesReady && services.length && services.every((service) =>
     service.containerState === 'running' && !['unhealthy', 'starting'].includes(service.containerHealth)

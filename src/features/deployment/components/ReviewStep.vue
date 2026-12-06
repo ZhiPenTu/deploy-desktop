@@ -147,7 +147,7 @@
               </template>
             </el-table-column>
           </el-table>
-          <div v-if="artifactFixableCount || artifactBlockedCount" class="input-row wrap artifact-actions">
+          <div v-if="artifactFixableCount" class="input-row wrap artifact-actions">
             <el-button
               v-if="artifactFixableCount"
               type="primary"
@@ -156,15 +156,8 @@
             >
               下一步：部署完整版本
             </el-button>
-            <el-button v-if="artifactBlockedCount" :disabled="busy" @click="emit('recheck')">
-              重新检查
-            </el-button>
             <p class="field-hint">
-              {{
-                artifactBlockedCount
-                  ? '先处理无法核对的路径并重新检查，才能继续。'
-                  : '下一步会写入交付包声明的全部受管文件。'
-              }}
+              下一步会写入交付包声明的全部受管文件；缺失、不一致或无法核对的路径会随部署一并替换。
             </p>
           </div>
         </el-tab-pane>
@@ -469,13 +462,7 @@ const artifactProblemCount = computed(() => {
 const artifactFixableCount = computed(
   () =>
     (props.review?.artifacts || []).filter((artifact) =>
-      ['missing', 'incomplete'].includes(artifact.status)
-    ).length
-);
-const artifactBlockedCount = computed(
-  () =>
-    (props.review?.artifacts || []).filter((artifact) =>
-      ['unconfirmed', 'invalid'].includes(artifact.status)
+      ['missing', 'incomplete', 'unconfirmed', 'invalid'].includes(artifact.status)
     ).length
 );
 const artifactHint = computed(() => {
