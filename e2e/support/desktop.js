@@ -103,6 +103,7 @@ export async function useDesktopBackend(
       usbImageImport: structuredClone(initialUsbImageImport),
       artifactDownload: structuredClone(initialArtifactDownload),
       openedBundle: structuredClone(initialOpenedBundle),
+      bundleDownloaded: { x86_64: false, aarch64: false },
       activeHostId: ''
     };
     const callbacks = new Map();
@@ -201,7 +202,9 @@ export async function useDesktopBackend(
                   engineVersion: '24.0.9',
                   composeVersion: '2.24.7',
                   engineFile: 'docker-24.0.9.tgz',
-                  composeFile: 'docker-compose'
+                  composeFile: 'docker-compose',
+                  downloaded: state.bundleDownloaded.x86_64,
+                  sizeBytes: state.bundleDownloaded.x86_64 ? 68 * 1024 * 1024 : 0
                 },
                 {
                   arch: 'aarch64',
@@ -209,7 +212,9 @@ export async function useDesktopBackend(
                   engineVersion: '24.0.9',
                   composeVersion: '2.24.7',
                   engineFile: 'docker-24.0.9.tgz',
-                  composeFile: 'docker-compose'
+                  composeFile: 'docker-compose',
+                  downloaded: state.bundleDownloaded.aarch64,
+                  sizeBytes: state.bundleDownloaded.aarch64 ? 66 * 1024 * 1024 : 0
                 }
               ],
               defaultArch: 'x86_64',
@@ -227,7 +232,8 @@ export async function useDesktopBackend(
           case 'upload_docker_bundle':
             return `${args.remoteDir}/docker-engine`;
           case 'predownload_docker_bundle': {
-            const target = args.host ? 'aarch64' : 'x86_64';
+            const target = args.arch || (args.host ? 'aarch64' : 'x86_64');
+            state.bundleDownloaded[target] = true;
             return {
               arch: target,
               path: `/tmp/deploy-desktop/docker-bundles/docker-bundle-${target}.tgz`,

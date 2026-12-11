@@ -45,10 +45,24 @@
           <div>
             <strong>安装 Docker 与 Compose</strong>
             <p class="field-hint">
-              本机联网时先点「提前下载」；之后即使本机没有网络，点「一键安装」也会直接使用已保存的离线包完成安装。
+              选择离线包架构：点「提前下载」保存到本机；点「一键安装」直接上传并安装，已下载的离线包断网也能用。
             </p>
           </div>
           <div class="action-row">
+            <el-select
+              class="bundle-select"
+              :model-value="bundleArch"
+              :disabled="busy || bundleOptionsLoading"
+              :no-data-text="bundleOptionsError || '暂无可用离线包'"
+              @update:model-value="(value) => emit('update:bundle-arch', value)"
+            >
+              <el-option
+                v-for="item in bundleOptions"
+                :key="item.arch"
+                :value="item.arch"
+                :label="`${item.label} · ${item.downloaded ? '已下载' : '可下载'}`"
+              />
+            </el-select>
             <el-button :loading="predownloading" :disabled="busy" @click="emit('predownload')">
               提前下载
             </el-button>
@@ -135,10 +149,21 @@ defineProps({
   predownloadMessage: { type: String, default: '' },
   predownloadPercent: { type: Number, default: 0 },
   predownloadError: { type: String, default: '' },
+  bundleOptions: { type: Array, default: () => [] },
+  bundleArch: { type: String, default: '' },
+  bundleOptionsLoading: { type: Boolean, default: false },
+  bundleOptionsError: { type: String, default: '' },
   environmentReady: { type: Boolean, default: false }
 });
 
-const emit = defineEmits(['recheck', 'auto-install', 'predownload', 'previous', 'next']);
+const emit = defineEmits([
+  'recheck',
+  'auto-install',
+  'predownload',
+  'update:bundle-arch',
+  'previous',
+  'next'
+]);
 </script>
 
 <style scoped>
@@ -255,7 +280,11 @@ h3 {
 }
 .auto-install-head .action-row {
   flex: 0 0 auto;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.bundle-select {
+  width: 250px;
 }
 .auto-install-head strong {
   display: block;

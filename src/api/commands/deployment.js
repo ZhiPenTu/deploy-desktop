@@ -16,7 +16,8 @@ export async function installDockerEngineAuto(target = {}, onProgress) {
       port: target.port ?? 22,
       user: target.user || null,
       keyPath: target.keyPath || null,
-      mediaDir: target.mediaDir || null
+      mediaDir: target.mediaDir || null,
+      arch: target.arch || null
     },
     onProgress
   );
@@ -29,7 +30,8 @@ export async function predownloadDockerBundle(target = {}, onProgress) {
       host: target.host || null,
       port: target.port ?? 22,
       user: target.user || null,
-      keyPath: target.keyPath || null
+      keyPath: target.keyPath || null,
+      arch: target.arch || null
     },
     onProgress
   );

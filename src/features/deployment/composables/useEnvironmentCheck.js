@@ -7,6 +7,7 @@ import {
   predownloadDockerBundle
 } from '../../../api/tauri.js';
 import { failureText } from '../domain/errors.js';
+import { useDockerBundleOptions } from './useDockerBundleOptions.js';
 
 /**
  * 目标环境的检测与 Docker 安装。
@@ -25,6 +26,7 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
   const predownloadMessage = ref('');
   const predownloadPercent = ref(0);
   const predownloadError = ref('');
+  const bundleOptions = useDockerBundleOptions();
 
   let envRevision = 0;
   let disposed = false;
@@ -49,7 +51,10 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
             config.remoteKey || null
           )
         : await checkLocalEnv(config.installDir);
-      if (current === envRevision && !disposed) envData.value = response;
+      if (current === envRevision && !disposed) {
+        envData.value = response;
+        await bundleOptions.load(response?.arch || '');
+      }
     } catch (error) {
       if (current === envRevision && !disposed) envError.value = failureText(error, '环境检测');
     } finally {
@@ -83,9 +88,10 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
               host: config.remoteHost,
               port: config.remotePort,
               user: config.remoteUser,
-              keyPath: config.remoteKey || null
+              keyPath: config.remoteKey || null,
+              arch: bundleOptions.arch.value || null
             }
-          : {},
+          : { arch: bundleOptions.arch.value || null },
         (event) => {
           autoInstallMessage.value = event?.message || '';
           const total = Number(event?.total) || 0;
@@ -132,9 +138,10 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
               host: config.remoteHost,
               port: config.remotePort,
               user: config.remoteUser,
-              keyPath: config.remoteKey || null
+              keyPath: config.remoteKey || null,
+              arch: bundleOptions.arch.value || null
             }
-          : {},
+          : { arch: bundleOptions.arch.value || null },
         (event) => {
           predownloadMessage.value = event?.message || '';
           const total = Number(event?.total) || 0;
@@ -146,6 +153,7 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
       );
       predownloadPercent.value = 100;
       predownloadMessage.value = `离线包已准备完成（${response?.arch || ''}），无网络时可直接一键安装`;
+      bundleOptions.markDownloaded(response?.arch, response?.sizeBytes);
     } catch (error) {
       predownloadError.value = failureText(error, '提前下载离线包');
       predownloadMessage.value = '';
@@ -176,6 +184,11 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
     predownloadMessage,
     predownloadPercent,
     predownloadError,
+    bundleOptions: bundleOptions.options,
+    bundleArch: bundleOptions.arch,
+    bundleOptionsLoading: bundleOptions.loading,
+    bundleOptionsError: bundleOptions.error,
+    selectBundleArch: bundleOptions.selectArch,
     environmentReady,
     checkEnvironment,
     autoInstallDocker,

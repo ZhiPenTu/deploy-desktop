@@ -114,6 +114,20 @@
           :closable="false"
         />
         <div class="install-action">
+          <el-select
+            class="bundle-select"
+            :model-value="bundleArch"
+            :disabled="autoInstalling || predownloading || bundleLoading"
+            :no-data-text="bundleError || '暂无可用离线包'"
+            @update:model-value="bundleOptions.selectArch($event)"
+          >
+            <el-option
+              v-for="item in bundleChoices"
+              :key="item.arch"
+              :value="item.arch"
+              :label="`${item.label} · ${item.downloaded ? '已下载' : '可下载'}`"
+            />
+          </el-select>
           <el-button :loading="predownloading" :disabled="autoInstalling" @click="handlePredownload">
             提前下载
           </el-button>
@@ -212,6 +226,7 @@ import {
 import { credentialById } from '../../connections/state.js';
 import { projectState } from '../../../config/project.js';
 import { createRequestScope } from '../../../shared/async/requestScope.js';
+import { useDockerBundleOptions } from '../../deployment/composables/useDockerBundleOptions.js';
 
 const props = defineProps({
   host: {
@@ -237,6 +252,11 @@ const autoInstallPercent = ref(0);
 const autoInstallSteps = ref([]);
 const env = ref(null);
 const readError = ref('');
+const bundleOptions = useDockerBundleOptions();
+const bundleChoices = bundleOptions.options;
+const bundleArch = bundleOptions.arch;
+const bundleLoading = bundleOptions.loading;
+const bundleError = bundleOptions.error;
 const envRequests = createRequestScope();
 onScopeDispose(() => envRequests.dispose());
 const credential = computed(() => credentialById(props.host?.credentialId));
@@ -270,7 +290,10 @@ const fetchEnv = async () => {
           credential.value?.privateKeyPath || props.connection.remoteKey || null
         )
       : await checkLocalEnv(checkDir.value || undefined);
-    if (envRequests.isCurrent(ticket)) env.value = response;
+    if (envRequests.isCurrent(ticket)) {
+      env.value = response;
+      await bundleOptions.load(response?.arch || '');
+    }
   } catch (e) {
     if (!envRequests.isCurrent(ticket)) return;
     env.value = null;
@@ -294,9 +317,10 @@ const handleAutoInstall = async () => {
             host: props.host.address,
             port: props.host.port || 22,
             user: credential.value?.username || props.connection.remoteUser || 'root',
-            keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null
+            keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null,
+            arch: bundleArch.value || null
           }
-        : {},
+        : { arch: bundleArch.value || null },
       (event) => {
         autoInstallMessage.value = event?.message || '';
         const total = Number(event?.total) || 0;
@@ -335,9 +359,10 @@ const handlePredownload = async () => {
             host: props.host.address,
             port: props.host.port || 22,
             user: credential.value?.username || props.connection.remoteUser || 'root',
-            keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null
+            keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null,
+            arch: bundleArch.value || null
           }
-        : {},
+        : { arch: bundleArch.value || null },
       (event) => {
         predownloadMessage.value = event?.message || '';
         const total = Number(event?.total) || 0;
@@ -349,6 +374,7 @@ const handlePredownload = async () => {
     );
     predownloadPercent.value = 100;
     predownloadMessage.value = `离线包已准备完成（${response?.arch || ''}），无网络时可直接一键安装`;
+    bundleOptions.markDownloaded(response?.arch, response?.sizeBytes);
     ElMessage.success('离线包已准备完成');
   } catch (e) {
     predownloadMessage.value = '';
@@ -483,6 +509,10 @@ watch(
   display: flex;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.bundle-select {
+  width: 250px;
 }
 
 .install-progress {

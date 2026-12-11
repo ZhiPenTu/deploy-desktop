@@ -171,13 +171,42 @@ test('提前下载按目标架构保存离线包到默认位置', async ({ page 
   await page.getByRole('button', { name: '下一步：检测环境' }).click();
 
   const environment = page.locator('.step-card').first();
+  await expect(environment.locator('.bundle-select')).toContainText('AMD64（x86_64） · 可下载');
   await environment.getByRole('button', { name: '提前下载' }).click();
 
   await expect(environment.locator('.auto-install-progress')).toContainText('离线包已准备完成');
+  await expect(environment.locator('.bundle-select')).toContainText('AMD64（x86_64） · 已下载');
   const call = await page.evaluate(() =>
     window.__deployTestCalls.find((item) => item.command === 'predownload_docker_bundle')
   );
-  expect(call.args).toMatchObject({ host: null, port: 22 });
+  expect(call.args).toMatchObject({ host: null, port: 22, arch: 'x86_64' });
+  expect(problems).toEqual([]);
+});
+
+test('提前下载可切换为 ARM64 离线包', async ({ page }) => {
+  const problems = [];
+  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
+
+  await useDesktopBackend(page, {
+    hosts: [localHost],
+    projects: [localProject],
+    activeProjectId: localProject.id,
+    localEnv: offlineEnv
+  });
+  await openWizard(page);
+  await page.getByRole('button', { name: '下一步：检测环境' }).click();
+
+  const environment = page.locator('.step-card').first();
+  await environment.locator('.bundle-select').click();
+  await page.getByRole('option', { name: 'ARM64（aarch64） · 可下载' }).click();
+  await environment.getByRole('button', { name: '提前下载' }).click();
+
+  await expect(environment.locator('.auto-install-progress')).toContainText('aarch64');
+  await expect(environment.locator('.bundle-select')).toContainText('ARM64（aarch64） · 已下载');
+  const call = await page.evaluate(() =>
+    window.__deployTestCalls.find((item) => item.command === 'predownload_docker_bundle')
+  );
+  expect(call.args).toMatchObject({ arch: 'aarch64' });
   expect(problems).toEqual([]);
 });
 

@@ -47,10 +47,15 @@
       :predownload-message="predownloadMessage"
       :predownload-percent="predownloadPercent"
       :predownload-error="predownloadError"
+      :bundle-options="bundleOptions"
+      :bundle-arch="bundleArch"
+      :bundle-options-loading="bundleOptionsLoading"
+      :bundle-options-error="bundleOptionsError"
       :environment-ready="environmentReady"
       @recheck="checkEnvironment"
       @auto-install="autoInstallDocker"
       @predownload="predownloadDocker"
+      @update:bundle-arch="selectBundleArch"
       @previous="previousStep"
       @next="nextStep"
     />
@@ -230,6 +235,10 @@ const {
   predownloadMessage,
   predownloadPercent,
   predownloadError,
+  bundleOptions,
+  bundleArch,
+  bundleOptionsLoading,
+  bundleOptionsError,
   autoInstallError,
   artifactPicker,
   candidate,
@@ -276,6 +285,7 @@ const {
   checkEnvironment,
   autoInstallDocker,
   predownloadDocker,
+  selectBundleArch,
   nextStep,
   previousStep,
   loadReview,

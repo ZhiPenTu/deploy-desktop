@@ -42,6 +42,9 @@ pub struct DockerBundleArch {
     pub compose_version: String,
     pub engine_file: String,
     pub compose_file: String,
+    /// 本机默认缓存中是否已有完整离线包。
+    pub downloaded: bool,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,15 +118,39 @@ fn arch_entries() -> Vec<DockerBundleArch> {
         ("aarch64", "ARM64（aarch64）"),
     ]
     .into_iter()
-    .map(|(arch, label)| DockerBundleArch {
-        arch: arch.to_string(),
-        label: label.to_string(),
-        engine_version: ENGINE_VERSION.to_string(),
-        compose_version: COMPOSE_VERSION.trim_start_matches('v').to_string(),
-        engine_file: format!("docker-{ENGINE_VERSION}.tgz"),
-        compose_file: "docker-compose".to_string(),
+    .map(|(arch, label)| {
+        let cached = bundle_cache_path(arch)
+            .ok()
+            .filter(|path| bundle_archive_is_complete(path));
+        DockerBundleArch {
+            arch: arch.to_string(),
+            label: label.to_string(),
+            engine_version: ENGINE_VERSION.to_string(),
+            compose_version: COMPOSE_VERSION.trim_start_matches('v').to_string(),
+            engine_file: format!("docker-{ENGINE_VERSION}.tgz"),
+            compose_file: "docker-compose".to_string(),
+            size_bytes: cached
+                .as_deref()
+                .and_then(|path| fs::metadata(path).ok())
+                .map(|meta| meta.len())
+                .unwrap_or(0),
+            downloaded: cached.is_some(),
+        }
     })
     .collect()
+}
+
+/// 提前下载与一键安装共用的默认离线包位置。
+pub(crate) fn bundle_cache_dir() -> Result<PathBuf, String> {
+    let base = dirs::cache_dir()
+        .or_else(dirs::data_dir)
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| "无法确定离线包缓存目录".to_string())?;
+    Ok(base.join("deploy-desktop").join("docker-bundles"))
+}
+
+pub(crate) fn bundle_cache_path(arch: &str) -> Result<PathBuf, String> {
+    Ok(bundle_cache_dir()?.join(format!("docker-bundle-{arch}.tgz")))
 }
 
 fn list_docker_bundle_architectures_blocking() -> Result<DockerBundleCatalog, String> {
@@ -508,15 +535,7 @@ fn upload_docker_bundle_blocking(
     local_path: String,
     remote_dir: String,
 ) -> Result<String, String> {
-    upload_docker_bundle_with_progress(
-        host,
-        port,
-        user,
-        key_path,
-        local_path,
-        remote_dir,
-        None,
-    )
+    upload_docker_bundle_with_progress(host, port, user, key_path, local_path, remote_dir, None)
 }
 
 /// 上传并解压离线包；`progress` 用于把已上传字节数回传给调用方。
@@ -619,6 +638,25 @@ mod tests {
         assert!(is_supported_arch("aarch64"));
         assert!(!is_supported_arch("armv7"));
         assert!(!is_supported_arch("../etc"));
+    }
+
+    #[test]
+    fn catalog_lists_both_architectures_with_cache_state() {
+        let entries = arch_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].arch, "x86_64");
+        assert!(entries[0].label.contains("AMD64"));
+        assert_eq!(entries[1].arch, "aarch64");
+        assert!(entries[1].label.contains("ARM64"));
+        for entry in entries {
+            assert_eq!(entry.engine_version, ENGINE_VERSION);
+        }
+    }
+
+    #[test]
+    fn cache_path_uses_arch_specific_file_name() {
+        let path = bundle_cache_path("aarch64").unwrap();
+        assert!(path.ends_with("docker-bundles/docker-bundle-aarch64.tgz"));
     }
 
     #[test]
