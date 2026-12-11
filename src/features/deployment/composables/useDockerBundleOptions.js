@@ -1,4 +1,4 @@
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { listDockerBundleArchitectures } from '../../../api/tauri.js';
 
 const ARCH_ALIASES = { amd64: 'x86_64', arm64: 'aarch64' };
@@ -8,31 +8,64 @@ export function normalizeBundleArch(value) {
   return ARCH_ALIASES[raw] || raw;
 }
 
+export function bundleKey(arch, version) {
+  return `${normalizeBundleArch(arch)}@${String(version || '').trim()}`;
+}
+
 /**
- * 离线包架构候选与缓存状态。
- * 「提前下载」与「一键安装」共用这份列表，下拉框里直接显示可下载或已下载。
+ * 离线包版本候选与缓存状态。
+ * 数据来自后端在线版本列表与本地缓存；下拉框里直接显示版本与可下载/已下载。
  */
 export function useDockerBundleOptions() {
   const options = ref([]);
   const arch = ref('');
+  const version = ref('');
   const loading = ref(false);
   const error = ref('');
 
-  function pick(preferred, fallback) {
-    // 已选架构仍然有效时保留用户选择，避免每次重新检测都被目标架构覆盖。
-    if (options.value.some((item) => item.arch === arch.value)) return;
-    const wanted = normalizeBundleArch(preferred);
-    if (wanted && options.value.some((item) => item.arch === wanted)) {
-      arch.value = wanted;
+  const selection = computed(() => bundleKey(arch.value, version.value));
+  const selected = computed(
+    () => options.value.find((item) => bundleKey(item.arch, item.version) === selection.value) || null
+  );
+
+  function pick(preferredArch, preferredVersion, defaultArch, defaultVersion) {
+    const wantedArch = normalizeBundleArch(preferredArch);
+    const wantedVersion = String(preferredVersion || '').trim();
+    if (options.value.some((item) => bundleKey(item.arch, item.version) === selection.value)) {
+      return; // 保留用户当前选择
+    }
+    const exact = options.value.find(
+      (item) => item.arch === wantedArch && item.version === wantedVersion
+    );
+    if (exact) {
+      arch.value = exact.arch;
+      version.value = exact.version;
       return;
     }
-    const next = normalizeBundleArch(fallback);
-    arch.value = options.value.some((item) => item.arch === next)
-      ? next
-      : options.value[0]?.arch || '';
+    // 没指定版本时优先使用默认版本，而不是在线列表里的最新版本。
+    const preferredDefault = options.value.find(
+      (item) => item.arch === wantedArch && item.version === defaultVersion
+    );
+    if (!wantedVersion && preferredDefault) {
+      arch.value = preferredDefault.arch;
+      version.value = preferredDefault.version;
+      return;
+    }
+    const sameArch = options.value.find((item) => item.arch === wantedArch);
+    if (sameArch) {
+      arch.value = sameArch.arch;
+      version.value = sameArch.version;
+      return;
+    }
+    const fallback = options.value.find(
+      (item) => item.arch === normalizeBundleArch(defaultArch) && item.version === defaultVersion
+    );
+    const first = fallback || options.value[0];
+    arch.value = first?.arch || '';
+    version.value = first?.version || '';
   }
 
-  async function load(preferred = '') {
+  async function load(preferredArch = '', preferredVersion = '') {
     if (loading.value) return;
     loading.value = true;
     error.value = '';
@@ -40,10 +73,15 @@ export function useDockerBundleOptions() {
       const response = await listDockerBundleArchitectures();
       options.value = (response?.architectures || []).map((item) => ({ ...item }));
       if (!options.value.length) {
-        error.value = '未获取到可用的离线包架构';
+        error.value = '未获取到可用的离线包版本';
         return;
       }
-      pick(preferred || arch.value, response?.defaultArch || '');
+      pick(
+        preferredArch || arch.value,
+        preferredVersion || version.value,
+        response?.defaultArch || '',
+        response?.defaultVersion || ''
+      );
     } catch (failure) {
       options.value = [];
       error.value = String(failure?.message || failure || '读取离线包状态失败');
@@ -52,23 +90,32 @@ export function useDockerBundleOptions() {
     }
   }
 
-  function markDownloaded(archName, sizeBytes) {
-    const target = normalizeBundleArch(archName);
+  function selectArch(value) {
+    const item = options.value.find((option) => bundleKey(option.arch, option.version) === value);
+    if (!item) return;
+    arch.value = item.arch;
+    version.value = item.version;
+  }
+
+  function markDownloaded(archName, engineVersion, sizeBytes) {
+    const key = bundleKey(archName, engineVersion);
     options.value = options.value.map((item) =>
-      item.arch === target
-        ? {
-            ...item,
-            downloaded: true,
-            sizeBytes: Number(sizeBytes) || item.sizeBytes
-          }
+      bundleKey(item.arch, item.version) === key
+        ? { ...item, downloaded: true, sizeBytes: Number(sizeBytes) || item.sizeBytes }
         : item
     );
   }
 
-  function selectArch(value) {
-    const next = normalizeBundleArch(value);
-    if (options.value.some((item) => item.arch === next)) arch.value = next;
-  }
-
-  return { options, arch, loading, error, load, selectArch, markDownloaded };
+  return {
+    options,
+    arch,
+    version,
+    selection,
+    selected,
+    loading,
+    error,
+    load,
+    selectArch,
+    markDownloaded
+  };
 }

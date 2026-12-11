@@ -38,7 +38,8 @@ const MAX_PART_BYTES: u64 = 1_500 * 1024 * 1024;
 pub struct DockerBundleArch {
     pub arch: String,
     pub label: String,
-    pub engine_version: String,
+    /// Docker Engine 静态二进制版本。
+    pub version: String,
     pub compose_version: String,
     pub engine_file: String,
     pub compose_file: String,
@@ -52,7 +53,9 @@ pub struct DockerBundleArch {
 pub struct DockerBundleCatalog {
     pub architectures: Vec<DockerBundleArch>,
     pub default_arch: String,
+    pub default_version: String,
     pub download_dir: String,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,18 +79,24 @@ pub struct DockerBundleResult {
 }
 
 #[tauri::command]
-pub async fn list_docker_bundle_architectures() -> Result<DockerBundleCatalog, String> {
-    crate::commands::blocking::run(list_docker_bundle_architectures_blocking).await
+pub async fn list_docker_bundle_architectures(
+    online: Option<bool>,
+) -> Result<DockerBundleCatalog, String> {
+    crate::commands::blocking::run(move || {
+        list_docker_bundle_architectures_blocking(online.unwrap_or(false))
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn download_docker_bundle(
     arch: String,
+    version: String,
     save_path: String,
     on_event: Channel<DockerBundleProgress>,
 ) -> Result<DockerBundleResult, String> {
     crate::commands::blocking::run(move || {
-        download_docker_bundle_blocking(arch, save_path, &|progress| {
+        download_docker_bundle_blocking(arch, version, save_path, &|progress| {
             let _ = on_event.send(progress.clone());
         })
     })
@@ -112,32 +121,109 @@ pub async fn upload_docker_bundle(
 /// 下载进度回调。命令入口用 Channel，其他调用方（自动安装）直接传闭包。
 pub(crate) type BundleProgressSink<'a> = &'a (dyn Fn(&DockerBundleProgress) + Send + Sync);
 
-fn arch_entries() -> Vec<DockerBundleArch> {
-    [
-        ("x86_64", "AMD64（x86_64）"),
-        ("aarch64", "ARM64（aarch64）"),
-    ]
-    .into_iter()
-    .map(|(arch, label)| {
-        let cached = bundle_cache_path(arch)
-            .ok()
-            .filter(|path| bundle_archive_is_complete(path));
-        DockerBundleArch {
-            arch: arch.to_string(),
-            label: label.to_string(),
-            engine_version: ENGINE_VERSION.to_string(),
-            compose_version: COMPOSE_VERSION.trim_start_matches('v').to_string(),
-            engine_file: format!("docker-{ENGINE_VERSION}.tgz"),
-            compose_file: "docker-compose".to_string(),
-            size_bytes: cached
-                .as_deref()
-                .and_then(|path| fs::metadata(path).ok())
-                .map(|meta| meta.len())
-                .unwrap_or(0),
-            downloaded: cached.is_some(),
+const MAX_LISTED_VERSIONS: usize = 12;
+
+const SUPPORTED_ARCHES: [(&str, &str); 2] = [
+    ("x86_64", "AMD64（x86_64）"),
+    ("aarch64", "ARM64（aarch64）"),
+];
+
+fn arch_entries(online: bool) -> (Vec<DockerBundleArch>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut entries = Vec::new();
+    for (arch, label) in SUPPORTED_ARCHES {
+        for version in available_versions(arch, online, &mut warnings) {
+            entries.push(bundle_entry(arch, label, &version));
         }
-    })
-    .collect()
+    }
+    (entries, warnings)
+}
+
+fn bundle_entry(arch: &str, label: &str, version: &str) -> DockerBundleArch {
+    let cached = bundle_cache_path(arch, version)
+        .ok()
+        .filter(|path| bundle_archive_is_complete(path));
+    DockerBundleArch {
+        arch: arch.to_string(),
+        label: label.to_string(),
+        version: version.to_string(),
+        compose_version: COMPOSE_VERSION.trim_start_matches('v').to_string(),
+        engine_file: format!("docker-{version}.tgz"),
+        compose_file: "docker-compose".to_string(),
+        size_bytes: cached
+            .as_deref()
+            .and_then(|path| fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .unwrap_or(0),
+        downloaded: cached.is_some(),
+    }
+}
+
+/// 在线版本列表 + 本机已下载版本；离线时只显示已下载与默认版本。
+fn available_versions(arch: &str, online: bool, warnings: &mut Vec<String>) -> Vec<String> {
+    let mut versions: Vec<String> = Vec::new();
+    if online {
+        match linux_index_versions(arch) {
+            Ok(list) => versions.extend(list),
+            Err(error) => {
+                log::warn!(target: "docker-bundle", "获取 {arch} 在线版本失败：{error}");
+                warnings.push(format!(
+                    "未能获取 Linux（{arch}）在线版本列表，仅显示本机已下载版本"
+                ));
+            }
+        }
+    }
+    versions.extend(cached_versions(arch));
+    versions.push(ENGINE_VERSION.to_string());
+    versions.sort_by(|left, right| compare_versions(right, left));
+    versions.dedup();
+    versions.truncate(MAX_LISTED_VERSIONS);
+    // 默认版本始终出现在列表里，避免被更新的在线版本挤出。
+    if !versions.iter().any(|version| version == ENGINE_VERSION) {
+        versions.pop();
+        versions.push(ENGINE_VERSION.to_string());
+    }
+    versions
+}
+
+fn linux_index_versions(arch: &str) -> Result<Vec<String>, String> {
+    let html = super::docker_download::fetch_text(&format!("{}/{arch}/", ENGINE_MIRRORS[0]))?;
+    Ok(super::docker_download::parse_linux_index(&html, arch)
+        .into_iter()
+        .map(|package| package.version)
+        .filter(|version| is_valid_version(version))
+        .collect())
+}
+
+fn cached_versions(arch: &str) -> Vec<String> {
+    let Ok(directory) = bundle_cache_dir() else {
+        return Vec::new();
+    };
+    let prefix = format!("docker-bundle-{arch}-");
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let version = name.strip_prefix(&prefix)?.strip_suffix(".tgz")?;
+            is_valid_version(version).then(|| version.to_string())
+        })
+        .collect()
+}
+
+fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    super::docker_download::compare_versions(left, right)
+}
+
+fn is_valid_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 32
+        && version.split('.').count() >= 2
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 /// 提前下载与一键安装共用的默认离线包位置。
@@ -149,20 +235,26 @@ pub(crate) fn bundle_cache_dir() -> Result<PathBuf, String> {
     Ok(base.join("deploy-desktop").join("docker-bundles"))
 }
 
-pub(crate) fn bundle_cache_path(arch: &str) -> Result<PathBuf, String> {
-    Ok(bundle_cache_dir()?.join(format!("docker-bundle-{arch}.tgz")))
+pub(crate) fn bundle_cache_path(arch: &str, version: &str) -> Result<PathBuf, String> {
+    Ok(bundle_cache_dir()?.join(format!("docker-bundle-{arch}-{version}.tgz")))
 }
 
-fn list_docker_bundle_architectures_blocking() -> Result<DockerBundleCatalog, String> {
+fn list_docker_bundle_architectures_blocking(online: bool) -> Result<DockerBundleCatalog, String> {
     let default_arch = if std::env::consts::ARCH == "aarch64" {
         "aarch64"
     } else {
         "x86_64"
     };
+    let (architectures, warnings) = arch_entries(online);
+    if architectures.is_empty() {
+        return Err("未能获取可用的 Docker 离线包版本列表，请检查网络后重试".to_string());
+    }
     Ok(DockerBundleCatalog {
-        architectures: arch_entries(),
+        architectures,
         default_arch: default_arch.to_string(),
+        default_version: ENGINE_VERSION.to_string(),
         download_dir: download_dir(),
+        warnings,
     })
 }
 
@@ -179,10 +271,10 @@ fn is_supported_arch(arch: &str) -> bool {
     matches!(arch, "x86_64" | "aarch64")
 }
 
-fn engine_urls(arch: &str) -> Vec<String> {
+fn engine_urls(arch: &str, version: &str) -> Vec<String> {
     ENGINE_MIRRORS
         .iter()
-        .map(|base| format!("{base}/{arch}/docker-{ENGINE_VERSION}.tgz"))
+        .map(|base| format!("{base}/{arch}/docker-{version}.tgz"))
         .collect()
 }
 
@@ -363,11 +455,15 @@ fn resolve_target(save_path: &str) -> Result<PathBuf, String> {
 
 pub(crate) fn download_docker_bundle_blocking(
     arch: String,
+    version: String,
     save_path: String,
     on_event: BundleProgressSink<'_>,
 ) -> Result<DockerBundleResult, String> {
     if !is_supported_arch(&arch) {
         return Err("所选架构无效，请重新选择".to_string());
+    }
+    if !is_valid_version(&version) {
+        return Err("所选 Docker 版本无效，请重新选择".to_string());
     }
     let target = resolve_target(&save_path)?;
     let parent = target
@@ -376,16 +472,23 @@ pub(crate) fn download_docker_bundle_blocking(
     fs::create_dir_all(parent).map_err(|error| format!("无法创建保存目录：{error}"))?;
 
     let suffix = crate::core::backup::unique_suffix();
-    let staging = parent.join(format!(".docker-bundle-{arch}-{suffix}"));
+    let staging = parent.join(format!(".docker-bundle-{arch}-{version}-{suffix}"));
     fs::create_dir_all(&staging).map_err(|error| format!("无法创建临时目录：{error}"))?;
 
     let result = (|| -> Result<DockerBundleResult, String> {
-        let engine_path = staging.join(format!("docker-{ENGINE_VERSION}.tgz"));
+        let engine_path = staging.join(format!("docker-{version}.tgz"));
         let compose_path = staging.join("docker-compose");
 
-        log::info!(target: "docker-bundle", "开始准备 Docker 离线包：架构={arch}");
-        let (engine_size, engine_sha) =
-            fetch_part(&engine_urls(&arch), &engine_path, "engine", on_event)?;
+        log::info!(
+            target: "docker-bundle",
+            "开始准备 Docker 离线包：架构={arch} 版本={version}"
+        );
+        let (engine_size, engine_sha) = fetch_part(
+            &engine_urls(&arch, &version),
+            &engine_path,
+            "engine",
+            on_event,
+        )?;
         validate_engine_tarball(&engine_path)?;
         let (compose_size, compose_sha) =
             fetch_part(&compose_urls(&arch), &compose_path, "compose", on_event)?;
@@ -399,19 +502,19 @@ pub(crate) fn download_docker_bundle_blocking(
         }
 
         let manifest = format!(
-            "{{\n  \"arch\": \"{arch}\",\n  \"engineVersion\": \"{ENGINE_VERSION}\",\n  \"composeVersion\": \"{}\",\n  \"engineFile\": \"docker-{ENGINE_VERSION}.tgz\",\n  \"engineSha256\": \"{engine_sha}\",\n  \"composeFile\": \"docker-compose\",\n  \"composeSha256\": \"{compose_sha}\"\n}}\n",
+            "{{\n  \"arch\": \"{arch}\",\n  \"engineVersion\": \"{version}\",\n  \"composeVersion\": \"{}\",\n  \"engineFile\": \"docker-{version}.tgz\",\n  \"engineSha256\": \"{engine_sha}\",\n  \"composeFile\": \"docker-compose\",\n  \"composeSha256\": \"{compose_sha}\"\n}}\n",
             COMPOSE_VERSION.trim_start_matches('v')
         );
         fs::write(staging.join("manifest.json"), manifest)
             .map_err(|error| format!("无法写入清单文件：{error}"))?;
 
-        // 目标可以是 .tgz 文件，也可以是目录；目录下统一生成 docker-bundle-<arch>.tgz。
+        // 目标可以是 .tgz 文件，也可以是目录；目录下统一生成 docker-bundle-<arch>-<version>.tgz。
         let archive_path = if target.is_dir()
             || matches!(
                 target.extension().and_then(|ext| ext.to_str()),
                 None | Some("tar")
             ) {
-            target.join(format!("docker-bundle-{arch}.tgz"))
+            target.join(format!("docker-bundle-{arch}-{version}.tgz"))
         } else {
             target.clone()
         };
@@ -642,26 +745,26 @@ mod tests {
 
     #[test]
     fn catalog_lists_both_architectures_with_cache_state() {
-        let entries = arch_entries();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].arch, "x86_64");
-        assert!(entries[0].label.contains("AMD64"));
-        assert_eq!(entries[1].arch, "aarch64");
-        assert!(entries[1].label.contains("ARM64"));
-        for entry in entries {
-            assert_eq!(entry.engine_version, ENGINE_VERSION);
-        }
+        let (entries, _warnings) = arch_entries(false);
+        assert!(entries.iter().any(|entry| entry.arch == "x86_64"));
+        assert!(entries.iter().any(|entry| entry.arch == "aarch64"));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.version == ENGINE_VERSION && entry.label.contains("AMD64")));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.version == ENGINE_VERSION && entry.label.contains("ARM64")));
     }
 
     #[test]
-    fn cache_path_uses_arch_specific_file_name() {
-        let path = bundle_cache_path("aarch64").unwrap();
-        assert!(path.ends_with("docker-bundles/docker-bundle-aarch64.tgz"));
+    fn cache_path_uses_arch_and_version_file_name() {
+        let path = bundle_cache_path("aarch64", "27.5.1").unwrap();
+        assert!(path.ends_with("docker-bundles/docker-bundle-aarch64-27.5.1.tgz"));
     }
 
     #[test]
     fn builds_fixed_official_urls() {
-        let engine = engine_urls("x86_64");
+        let engine = engine_urls("x86_64", ENGINE_VERSION);
         assert!(engine[0].ends_with("/x86_64/docker-24.0.9.tgz"));
         assert!(engine.iter().all(|url| url.contains("24.0.9")));
         let compose = compose_urls("aarch64");
@@ -684,9 +787,10 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let sink = |_: &DockerBundleProgress| {};
         for arch in ["x86_64", "aarch64"] {
-            let target = root.join(format!("docker-bundle-{arch}.tgz"));
+            let target = root.join(format!("docker-bundle-{arch}-{ENGINE_VERSION}.tgz"));
             let result = download_docker_bundle_blocking(
                 arch.to_string(),
+                ENGINE_VERSION.to_string(),
                 target.to_string_lossy().to_string(),
                 &sink,
             )
@@ -702,7 +806,9 @@ mod tests {
                 .map(|entry| entry.unwrap().path().unwrap().to_string_lossy().to_string())
                 .collect::<Vec<_>>();
             assert!(names.iter().any(|name| name.ends_with("docker-compose")));
-            assert!(names.iter().any(|name| name.contains("docker-24.0.9.tgz")));
+            assert!(names
+                .iter()
+                .any(|name| name.contains(&format!("docker-{ENGINE_VERSION}.tgz"))));
             assert!(names.iter().any(|name| name.ends_with("manifest.json")));
         }
         fs::remove_dir_all(root).unwrap();

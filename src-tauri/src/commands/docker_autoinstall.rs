@@ -45,6 +45,7 @@ pub struct DockerAutoInstallResult {
 #[serde(rename_all = "camelCase")]
 pub struct DockerPredownloadResult {
     pub arch: String,
+    pub version: String,
     pub path: String,
     pub size_bytes: u64,
 }
@@ -57,13 +58,14 @@ pub async fn predownload_docker_bundle(
     user: Option<String>,
     key_path: Option<String>,
     arch: Option<String>,
+    engine_version: Option<String>,
     on_event: Channel<DockerAutoInstallProgress>,
 ) -> Result<DockerPredownloadResult, String> {
     crate::commands::blocking::run(move || {
         let sink: ProgressSink = Arc::new(move |progress: &DockerAutoInstallProgress| {
             let _ = on_event.send(progress.clone());
         });
-        predownload_docker_bundle_blocking(host, port, user, key_path, arch, sink)
+        predownload_docker_bundle_blocking(host, port, user, key_path, arch, engine_version, sink)
     })
     .await
 }
@@ -74,6 +76,7 @@ pub(crate) fn predownload_docker_bundle_blocking(
     user: Option<String>,
     key_path: Option<String>,
     arch: Option<String>,
+    engine_version: Option<String>,
     on_event: ProgressSink,
 ) -> Result<DockerPredownloadResult, String> {
     let chosen = arch
@@ -100,13 +103,14 @@ pub(crate) fn predownload_docker_bundle_blocking(
             .arch
         }
     };
+    let version = resolve_engine_version(engine_version.as_deref())?;
     on_event(&DockerAutoInstallProgress {
         stage: "download".to_string(),
-        message: format!("正在准备 {arch} 离线包"),
+        message: format!("正在准备 Docker {version}（{arch}）离线包"),
         downloaded: 0,
         total: 0,
     });
-    let archive = prepare_bundle(&arch, &on_event)?;
+    let archive = prepare_bundle(&arch, &version, &on_event)?;
     let size = archive_size(&archive);
     on_event(&DockerAutoInstallProgress {
         stage: "done".to_string(),
@@ -116,6 +120,7 @@ pub(crate) fn predownload_docker_bundle_blocking(
     });
     Ok(DockerPredownloadResult {
         arch,
+        version,
         path: archive.to_string_lossy().to_string(),
         size_bytes: size,
     })
@@ -129,13 +134,23 @@ pub async fn install_docker_engine_auto(
     key_path: Option<String>,
     media_dir: Option<String>,
     arch: Option<String>,
+    engine_version: Option<String>,
     on_event: Channel<DockerAutoInstallProgress>,
 ) -> Result<DockerAutoInstallResult, String> {
     crate::commands::blocking::run(move || {
         let sink: ProgressSink = Arc::new(move |progress: &DockerAutoInstallProgress| {
             let _ = on_event.send(progress.clone());
         });
-        install_docker_engine_auto_blocking(host, port, user, key_path, media_dir, arch, sink)
+        install_docker_engine_auto_blocking(
+            host,
+            port,
+            user,
+            key_path,
+            media_dir,
+            arch,
+            engine_version,
+            sink,
+        )
     })
     .await
 }
@@ -147,6 +162,7 @@ pub(crate) fn install_docker_engine_auto_blocking(
     key_path: Option<String>,
     media_dir: Option<String>,
     arch: Option<String>,
+    engine_version: Option<String>,
     on_event: ProgressSink,
 ) -> Result<DockerAutoInstallResult, String> {
     let remote = host
@@ -174,8 +190,9 @@ pub(crate) fn install_docker_engine_auto_blocking(
         ));
     }
     let remote_media_dir = target.media_dir;
+    let version = resolve_engine_version(engine_version.as_deref())?;
 
-    let archive = prepare_bundle(&arch, &on_event)?;
+    let archive = prepare_bundle(&arch, &version, &on_event)?;
 
     match remote {
         Some(address) => {
@@ -356,6 +373,21 @@ pub(crate) fn normalize_arch(raw: &str) -> Option<String> {
     }
 }
 
+/// 选中版本优先，未选择时使用默认版本。
+fn resolve_engine_version(chosen: Option<&str>) -> Result<String, String> {
+    let value = chosen.map(str::trim).filter(|value| !value.is_empty());
+    let version = value.unwrap_or(ENGINE_VERSION);
+    let valid = version.len() <= 32
+        && version.split('.').count() >= 2
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()));
+    if !valid {
+        return Err(format!("所选 Docker 版本 {version} 无效，请重新选择"));
+    }
+    Ok(version.to_string())
+}
+
 /// 界面可选架构优先，未选择时沿用目标主机架构。
 fn resolve_requested_arch(chosen: Option<&str>, fallback: &str) -> Result<String, String> {
     match chosen.map(str::trim).filter(|value| !value.is_empty()) {
@@ -368,8 +400,8 @@ fn resolve_requested_arch(chosen: Option<&str>, fallback: &str) -> Result<String
 }
 
 /// 复用本机已生成的离线包，缺失或不完整时重新下载。
-fn prepare_bundle(arch: &str, on_event: &ProgressSink) -> Result<PathBuf, String> {
-    let archive = bundle_cache_path(arch)?;
+fn prepare_bundle(arch: &str, version: &str, on_event: &ProgressSink) -> Result<PathBuf, String> {
+    let archive = bundle_cache_path(arch, version)?;
     if let Some(directory) = archive.parent() {
         std::fs::create_dir_all(directory)
             .map_err(|error| format!("无法创建离线包缓存目录：{error}"))?;
@@ -386,7 +418,7 @@ fn prepare_bundle(arch: &str, on_event: &ProgressSink) -> Result<PathBuf, String
     let _ = std::fs::remove_file(&archive);
     on_event(&DockerAutoInstallProgress {
         stage: "download".to_string(),
-        message: format!("正在下载 Docker {ENGINE_VERSION} 与 Compose {COMPOSE_VERSION}"),
+        message: format!("正在下载 Docker {version} 与 Compose {COMPOSE_VERSION}"),
         downloaded: 0,
         total: 0,
     });
@@ -406,6 +438,7 @@ fn prepare_bundle(arch: &str, on_event: &ProgressSink) -> Result<PathBuf, String
     };
     let result = download_docker_bundle_blocking(
         arch.to_string(),
+        version.to_string(),
         archive.to_string_lossy().to_string(),
         &progress_sink,
     )

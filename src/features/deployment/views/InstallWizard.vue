@@ -43,19 +43,15 @@
       :auto-install-message="autoInstallMessage"
       :auto-install-percent="autoInstallPercent"
       :auto-install-steps="autoInstallSteps"
-      :predownloading="predownloading"
-      :predownload-message="predownloadMessage"
-      :predownload-percent="predownloadPercent"
-      :predownload-error="predownloadError"
       :bundle-options="bundleOptions"
-      :bundle-arch="bundleArch"
+      :bundle-selection="bundleSelection"
       :bundle-options-loading="bundleOptionsLoading"
       :bundle-options-error="bundleOptionsError"
       :environment-ready="environmentReady"
       @recheck="checkEnvironment"
       @auto-install="autoInstallDocker"
-      @predownload="predownloadDocker"
       @update:bundle-arch="selectBundleArch"
+      @go-packages="emit('go-packages')"
       @previous="previousStep"
       @next="nextStep"
     />
@@ -194,7 +190,14 @@ const props = defineProps({
   connection: { type: Object, required: true },
   presetBundle: { type: Object, default: null }
 });
-const emit = defineEmits(['go-dashboard', 'go-images', 'go-artifacts', 'go-projects', 'busy-change']);
+const emit = defineEmits([
+  'go-dashboard',
+  'go-images',
+  'go-artifacts',
+  'go-projects',
+  'go-packages',
+  'busy-change'
+]);
 const hasProject = computed(() => Boolean(projectState.project?.id));
 const projects = computed(() => projectState.projects);
 const selectedProjectId = computed(() => projectState.project?.id || '');
@@ -231,12 +234,8 @@ const {
   autoInstallMessage,
   autoInstallPercent,
   autoInstallSteps,
-  predownloading,
-  predownloadMessage,
-  predownloadPercent,
-  predownloadError,
   bundleOptions,
-  bundleArch,
+  bundleSelection,
   bundleOptionsLoading,
   bundleOptionsError,
   autoInstallError,
@@ -284,7 +283,6 @@ const {
   setupAccess,
   checkEnvironment,
   autoInstallDocker,
-  predownloadDocker,
   selectBundleArch,
   nextStep,
   previousStep,

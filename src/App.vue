@@ -39,6 +39,7 @@
           @go-images="navigateTab('images')"
           @go-artifacts="navigateTab('artifacts')"
           @go-projects="navigateTab('projects')"
+          @go-packages="navigateTab('packages')"
         />
 
         <EnvCheck
@@ -46,6 +47,7 @@
           :host="selectedStatusHost"
           :connection="connection"
           @go-hosts="navigateTab('hosts')"
+          @go-packages="navigateTab('packages')"
         />
 
         <Dashboard
@@ -55,6 +57,8 @@
           @go-hosts="navigateTab('hosts')"
           @go-projects="navigateTab('projects')"
         />
+
+        <DockerPackages v-else-if="currentTab === 'packages'" />
 
         <ArtifactCenter
           v-else-if="currentTab === 'artifacts'"
@@ -113,6 +117,7 @@ import Projects from './features/projects/views/Projects.vue';
 import Credentials from './features/connections/views/Credentials.vue';
 import Hosts from './features/connections/views/Hosts.vue';
 import InstallWizard from './features/deployment/views/InstallWizard.vue';
+import DockerPackages from './features/deployment/views/DockerPackages.vue';
 import EnvCheck from './features/monitoring/views/EnvCheck.vue';
 import Dashboard from './features/monitoring/views/Dashboard.vue';
 import ImageManager from './features/images/views/ImageManager.vue';

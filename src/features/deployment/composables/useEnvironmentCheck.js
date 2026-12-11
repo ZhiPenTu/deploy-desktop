@@ -89,9 +89,13 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
               port: config.remotePort,
               user: config.remoteUser,
               keyPath: config.remoteKey || null,
-              arch: bundleOptions.arch.value || null
+              arch: bundleOptions.arch.value || null,
+              engineVersion: bundleOptions.version.value || null
             }
-          : { arch: bundleOptions.arch.value || null },
+          : {
+              arch: bundleOptions.arch.value || null,
+              engineVersion: bundleOptions.version.value || null
+            },
         (event) => {
           autoInstallMessage.value = event?.message || '';
           const total = Number(event?.total) || 0;
@@ -139,9 +143,13 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
               port: config.remotePort,
               user: config.remoteUser,
               keyPath: config.remoteKey || null,
-              arch: bundleOptions.arch.value || null
+              arch: bundleOptions.arch.value || null,
+              engineVersion: bundleOptions.version.value || null
             }
-          : { arch: bundleOptions.arch.value || null },
+          : {
+              arch: bundleOptions.arch.value || null,
+              engineVersion: bundleOptions.version.value || null
+            },
         (event) => {
           predownloadMessage.value = event?.message || '';
           const total = Number(event?.total) || 0;
@@ -152,8 +160,8 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
         }
       );
       predownloadPercent.value = 100;
-      predownloadMessage.value = `离线包已准备完成（${response?.arch || ''}），无网络时可直接一键安装`;
-      bundleOptions.markDownloaded(response?.arch, response?.sizeBytes);
+      predownloadMessage.value = `离线包已准备完成（${response?.arch || ''} Docker ${response?.version || ''}），无网络时可直接一键安装`;
+      bundleOptions.markDownloaded(response?.arch, response?.version, response?.sizeBytes);
     } catch (error) {
       predownloadError.value = failureText(error, '提前下载离线包');
       predownloadMessage.value = '';
@@ -186,6 +194,8 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
     predownloadError,
     bundleOptions: bundleOptions.options,
     bundleArch: bundleOptions.arch,
+    bundleVersion: bundleOptions.version,
+    bundleSelection: bundleOptions.selection,
     bundleOptionsLoading: bundleOptions.loading,
     bundleOptionsError: bundleOptions.error,
     selectBundleArch: bundleOptions.selectArch,

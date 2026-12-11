@@ -27,6 +27,9 @@ pub struct DockerOfflinePackage {
     pub version: String,
     pub build: String,
     pub file_name: String,
+    /// 默认下载目录中是否已有同名文件。
+    pub downloaded: bool,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,12 +105,22 @@ fn list_docker_offline_packages_blocking() -> Result<DockerOfflineCatalog, Strin
     }
 
     normalize_packages(&mut packages);
+    let dir = download_dir();
+    for package in &mut packages {
+        let path = PathBuf::from(&dir).join(&package.file_name);
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.is_file() && meta.len() > 0 {
+                package.downloaded = true;
+                package.size_bytes = meta.len();
+            }
+        }
+    }
     if packages.is_empty() {
         return Err("暂时无法获取 Docker 离线包版本列表，请检查网络后重试".to_string());
     }
 
     let default_platform = default_platform(&packages);
-    let download_dir = download_dir();
+    let download_dir = dir;
     Ok(DockerOfflineCatalog {
         packages,
         default_platform,
@@ -116,7 +129,7 @@ fn list_docker_offline_packages_blocking() -> Result<DockerOfflineCatalog, Strin
     })
 }
 
-fn fetch_text(url: &str) -> Result<String, String> {
+pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
         .user_agent(concat!("deploy-desktop/", env!("CARGO_PKG_VERSION")))
@@ -143,7 +156,7 @@ fn fetch_text(url: &str) -> Result<String, String> {
     })
 }
 
-fn parse_linux_index(html: &str, arch: &str) -> Vec<DockerOfflinePackage> {
+pub(crate) fn parse_linux_index(html: &str, arch: &str) -> Vec<DockerOfflinePackage> {
     let mut seen = HashSet::new();
     let mut packages = Vec::new();
     let mut rest = html;
@@ -161,6 +174,8 @@ fn parse_linux_index(html: &str, arch: &str) -> Vec<DockerOfflinePackage> {
                     build: String::new(),
                     file_name: format!("docker-{version}.tgz"),
                     version,
+                    downloaded: false,
+                    size_bytes: 0,
                 });
             }
         }
@@ -273,6 +288,8 @@ fn push_desktop_package(
         version: version.to_string(),
         build: build.to_string(),
         file_name,
+        downloaded: false,
+        size_bytes: 0,
     });
 }
 
@@ -303,7 +320,7 @@ fn platform_rank(package: &DockerOfflinePackage) -> (u8, &str) {
     (rank, package.platform.as_str())
 }
 
-fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
     let left_parts = version_parts(left);
     let right_parts = version_parts(right);
     for index in 0..left_parts.len().max(right_parts.len()) {
@@ -668,6 +685,8 @@ mod tests {
                 version: "29.8.0".to_string(),
                 build: String::new(),
                 file_name: "docker-29.8.0.tgz".to_string(),
+                downloaded: false,
+                size_bytes: 0,
             },
             DockerOfflinePackage {
                 platform: "linux".to_string(),
@@ -675,6 +694,8 @@ mod tests {
                 version: "29.10.0".to_string(),
                 build: String::new(),
                 file_name: "docker-29.10.0.tgz".to_string(),
+                downloaded: false,
+                size_bytes: 0,
             },
         ];
         normalize_packages(&mut packages);

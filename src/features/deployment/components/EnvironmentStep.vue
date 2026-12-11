@@ -45,27 +45,25 @@
           <div>
             <strong>安装 Docker 与 Compose</strong>
             <p class="field-hint">
-              选择离线包架构：点「提前下载」保存到本机；点「一键安装」直接上传并安装，已下载的离线包断网也能用。
+              选择离线包版本后点「一键安装」；已下载的版本断网也能安装，未下载的版本会先联网下载。
+              <el-button link type="primary" @click="emit('go-packages')">打开离线包下载</el-button>
             </p>
           </div>
           <div class="action-row">
             <el-select
               class="bundle-select"
-              :model-value="bundleArch"
+              :model-value="bundleSelection"
               :disabled="busy || bundleOptionsLoading"
               :no-data-text="bundleOptionsError || '暂无可用离线包'"
               @update:model-value="(value) => emit('update:bundle-arch', value)"
             >
               <el-option
                 v-for="item in bundleOptions"
-                :key="item.arch"
-                :value="item.arch"
-                :label="`${item.label} · ${item.downloaded ? '已下载' : '可下载'}`"
+                :key="`${item.arch}@${item.version}`"
+                :value="`${item.arch}@${item.version}`"
+                :label="`${item.label} ${item.version} · ${item.downloaded ? '已下载' : '可下载'}`"
               />
             </el-select>
-            <el-button :loading="predownloading" :disabled="busy" @click="emit('predownload')">
-              提前下载
-            </el-button>
             <el-button
               type="primary"
               :loading="autoInstalling"
@@ -75,20 +73,6 @@
               一键安装
             </el-button>
           </div>
-        </div>
-        <div
-          v-if="predownloading || predownloadMessage || predownloadError"
-          class="auto-install-progress"
-        >
-          <el-progress v-if="predownloading" :percentage="predownloadPercent" />
-          <p v-if="predownloadMessage" class="field-hint">{{ predownloadMessage }}</p>
-          <el-alert
-            v-if="predownloadError"
-            :title="predownloadError"
-            type="error"
-            :closable="false"
-            show-icon
-          />
         </div>
       </div>
       <div
@@ -145,12 +129,8 @@ defineProps({
   autoInstallMessage: { type: String, default: '' },
   autoInstallPercent: { type: Number, default: 0 },
   autoInstallSteps: { type: Array, default: () => [] },
-  predownloading: { type: Boolean, default: false },
-  predownloadMessage: { type: String, default: '' },
-  predownloadPercent: { type: Number, default: 0 },
-  predownloadError: { type: String, default: '' },
   bundleOptions: { type: Array, default: () => [] },
-  bundleArch: { type: String, default: '' },
+  bundleSelection: { type: String, default: '' },
   bundleOptionsLoading: { type: Boolean, default: false },
   bundleOptionsError: { type: String, default: '' },
   environmentReady: { type: Boolean, default: false }
@@ -159,8 +139,8 @@ defineProps({
 const emit = defineEmits([
   'recheck',
   'auto-install',
-  'predownload',
   'update:bundle-arch',
+  'go-packages',
   'previous',
   'next'
 ]);
@@ -284,7 +264,7 @@ h3 {
   justify-content: flex-end;
 }
 .bundle-select {
-  width: 250px;
+  width: 290px;
 }
 .auto-install-head strong {
   display: block;

@@ -219,6 +219,8 @@ export function useDeploymentWizard(config, emit) {
     predownloadError,
     bundleOptions,
     bundleArch,
+    bundleVersion,
+    bundleSelection,
     bundleOptionsLoading,
     bundleOptionsError,
     selectBundleArch,
@@ -878,5 +880,5 @@ export function useDeploymentWizard(config, emit) {
 
   const { progressStep, progressPercent, progressMessage, elapsedText } = executionFeedback;
 
-  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, autoInstalling, autoInstallMessage, autoInstallPercent, autoInstallSteps, autoInstallError, predownloading, predownloadMessage, predownloadPercent, predownloadError, bundleOptions, bundleArch, bundleOptionsLoading, bundleOptionsError, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, autoInstallDocker, predownloadDocker, selectBundleArch, nextStep, previousStep, loadReview, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
+  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, autoInstalling, autoInstallMessage, autoInstallPercent, autoInstallSteps, autoInstallError, predownloading, predownloadMessage, predownloadPercent, predownloadError, bundleOptions, bundleArch, bundleVersion, bundleSelection, bundleOptionsLoading, bundleOptionsError, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, autoInstallDocker, predownloadDocker, selectBundleArch, nextStep, previousStep, loadReview, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
 }

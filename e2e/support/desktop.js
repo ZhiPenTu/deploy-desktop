@@ -103,7 +103,7 @@ export async function useDesktopBackend(
       usbImageImport: structuredClone(initialUsbImageImport),
       artifactDownload: structuredClone(initialArtifactDownload),
       openedBundle: structuredClone(initialOpenedBundle),
-      bundleDownloaded: { x86_64: false, aarch64: false },
+      bundleDownloaded: {},
       activeHostId: ''
     };
     const callbacks = new Map();
@@ -193,33 +193,38 @@ export async function useDesktopBackend(
               sizeBytes: 623748528,
               sha256: 'test-digest'
             };
-          case 'list_docker_bundle_architectures':
+          case 'list_docker_bundle_architectures': {
+            const allVersions = ['27.5.1', '24.0.9'];
+            const architectures = [];
+            for (const [arch, label] of [
+              ['x86_64', 'AMD64（x86_64）'],
+              ['aarch64', 'ARM64（aarch64）']
+            ]) {
+              const versions = args.online
+                ? allVersions
+                : ['24.0.9', ...allVersions.filter((version) => state.bundleDownloaded[`${arch}@${version}`])];
+              for (const version of [...new Set(versions)]) {
+                const key = `${arch}@${version}`;
+                architectures.push({
+                  arch,
+                  label,
+                  version,
+                  composeVersion: '2.24.7',
+                  engineFile: `docker-${version}.tgz`,
+                  composeFile: 'docker-compose',
+                  downloaded: state.bundleDownloaded[key],
+                  sizeBytes: state.bundleDownloaded[key] ? 68 * 1024 * 1024 : 0
+                });
+              }
+            }
             return {
-              architectures: [
-                {
-                  arch: 'x86_64',
-                  label: 'AMD64（x86_64）',
-                  engineVersion: '24.0.9',
-                  composeVersion: '2.24.7',
-                  engineFile: 'docker-24.0.9.tgz',
-                  composeFile: 'docker-compose',
-                  downloaded: state.bundleDownloaded.x86_64,
-                  sizeBytes: state.bundleDownloaded.x86_64 ? 68 * 1024 * 1024 : 0
-                },
-                {
-                  arch: 'aarch64',
-                  label: 'ARM64（aarch64）',
-                  engineVersion: '24.0.9',
-                  composeVersion: '2.24.7',
-                  engineFile: 'docker-24.0.9.tgz',
-                  composeFile: 'docker-compose',
-                  downloaded: state.bundleDownloaded.aarch64,
-                  sizeBytes: state.bundleDownloaded.aarch64 ? 66 * 1024 * 1024 : 0
-                }
-              ],
+              architectures,
               defaultArch: 'x86_64',
-              downloadDir: '/tmp/downloads'
+              defaultVersion: '24.0.9',
+              downloadDir: '/tmp/downloads',
+              warnings: []
             };
+          }
           case 'download_docker_bundle':
             return {
               arch: args.arch,
@@ -233,10 +238,12 @@ export async function useDesktopBackend(
             return `${args.remoteDir}/docker-engine`;
           case 'predownload_docker_bundle': {
             const target = args.arch || (args.host ? 'aarch64' : 'x86_64');
-            state.bundleDownloaded[target] = true;
+            const version = args.engineVersion || '24.0.9';
+            state.bundleDownloaded[`${target}@${version}`] = true;
             return {
               arch: target,
-              path: `/tmp/deploy-desktop/docker-bundles/docker-bundle-${target}.tgz`,
+              version,
+              path: `/tmp/deploy-desktop/docker-bundles/docker-bundle-${target}-${version}.tgz`,
               sizeBytes: 68 * 1024 * 1024
             };
           }

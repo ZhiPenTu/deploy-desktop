@@ -1,6 +1,7 @@
 import {
   Box,
   Connection,
+  Download,
   Files,
   FolderOpened,
   Key,
@@ -26,6 +27,7 @@ export const pages = {
   dashboard: { title: '集群监控', group: '运行', hidden: true },
   logs: { title: '日志诊断', group: '运行', hidden: true },
   artifacts: { title: '制品中心', group: '资源', icon: Box },
+  packages: { title: '离线包下载', group: '资源', icon: Download },
   images: { title: '镜像与离线包', group: '资源', icon: Files },
   usb: { title: 'USB 中转', group: '资源', icon: Van },
   mcp: { title: 'MCP 服务', group: '高级', icon: Connection },
@@ -41,6 +43,7 @@ export const pageOrder = [
   'dashboard',
   'logs',
   'artifacts',
+  'packages',
   'images',
   'usb',
   'mcp',

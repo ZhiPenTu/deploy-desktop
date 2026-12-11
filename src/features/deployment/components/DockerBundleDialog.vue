@@ -185,7 +185,7 @@ const selected = computed(
 
 const versionText = computed(() =>
   selected.value
-    ? `Docker ${selected.value.engineVersion} / Compose ${selected.value.composeVersion}`
+    ? `Docker ${selected.value.version} / Compose ${selected.value.composeVersion}`
     : ''
 );
 
@@ -274,7 +274,7 @@ async function download() {
   resetResult();
   progressText.value = '正在下载 Docker 引擎与 Compose';
   try {
-    const response = await downloadDockerBundle(arch.value, savePath.value, (event) => {
+    const response = await downloadDockerBundle(arch.value, selected.value?.version || '', savePath.value, (event) => {
       if (event.stage === 'done') {
         progressText.value = '下载完成，正在生成离线包';
         return;

@@ -108,7 +108,7 @@
       <div v-if="!env.docker_running || !env.compose_installed" class="install-prompt">
         <el-alert
           title="Docker 或 Compose 未就绪"
-          description="先点「提前下载」把对应架构的离线包保存到本机默认位置；之后即使本机没有网络，一键安装也能直接使用它。"
+          description="选择离线包版本后点「一键安装」；已下载的版本断网也能安装，未下载的版本会先联网下载。"
           type="warning"
           show-icon
           :closable="false"
@@ -116,33 +116,33 @@
         <div class="install-action">
           <el-select
             class="bundle-select"
-            :model-value="bundleArch"
-            :disabled="autoInstalling || predownloading || bundleLoading"
+            :model-value="bundleSelection"
+            :disabled="autoInstalling || bundleLoading"
             :no-data-text="bundleError || '暂无可用离线包'"
             @update:model-value="bundleOptions.selectArch($event)"
           >
             <el-option
               v-for="item in bundleChoices"
-              :key="item.arch"
-              :value="item.arch"
-              :label="`${item.label} · ${item.downloaded ? '已下载' : '可下载'}`"
+              :key="`${item.arch}@${item.version}`"
+              :value="`${item.arch}@${item.version}`"
+              :label="`${item.label} ${item.version} · ${item.downloaded ? '已下载' : '可下载'}`"
             />
           </el-select>
-          <el-button :loading="predownloading" :disabled="autoInstalling" @click="handlePredownload">
-            提前下载
-          </el-button>
           <el-button
             type="primary"
             :loading="autoInstalling"
-            :disabled="predownloading"
+            :disabled="bundleLoading"
             @click="handleAutoInstall"
           >
             一键安装 Docker 与 Compose
           </el-button>
+          <el-button link type="primary" @click="$emit('go-packages')">
+            打开离线包下载
+          </el-button>
         </div>
-        <div v-if="predownloading || predownloadMessage" class="install-progress">
-          <el-progress v-if="predownloading" :percentage="predownloadPercent" />
-          <p class="hint">{{ predownloadMessage }}</p>
+        <div v-if="autoInstalling || autoInstallMessage" class="install-progress">
+          <el-progress :percentage="autoInstallPercent" />
+          <p class="hint">{{ autoInstallMessage }}</p>
         </div>
         <ul v-if="autoInstallSteps.length" class="install-steps">
           <li v-for="(item, index) in autoInstallSteps" :key="index">
@@ -220,8 +220,7 @@ import { ElMessage } from 'element-plus';
 import {
   checkLocalEnv,
   checkRemoteEnv,
-  installDockerEngineAuto,
-  predownloadDockerBundle
+  installDockerEngineAuto
 } from '../../../api/tauri.js';
 import { credentialById } from '../../connections/state.js';
 import { projectState } from '../../../config/project.js';
@@ -239,14 +238,11 @@ const props = defineProps({
   }
 });
 
-defineEmits(['go-hosts']);
+defineEmits(['go-hosts', 'go-packages']);
 
 const isRemote = computed(() => props.host?.kind !== 'local');
 const loading = ref(false);
 const autoInstalling = ref(false);
-const predownloading = ref(false);
-const predownloadMessage = ref('');
-const predownloadPercent = ref(0);
 const autoInstallMessage = ref('');
 const autoInstallPercent = ref(0);
 const autoInstallSteps = ref([]);
@@ -255,6 +251,7 @@ const readError = ref('');
 const bundleOptions = useDockerBundleOptions();
 const bundleChoices = bundleOptions.options;
 const bundleArch = bundleOptions.arch;
+const bundleSelection = bundleOptions.selection;
 const bundleLoading = bundleOptions.loading;
 const bundleError = bundleOptions.error;
 const envRequests = createRequestScope();
@@ -318,9 +315,13 @@ const handleAutoInstall = async () => {
             port: props.host.port || 22,
             user: credential.value?.username || props.connection.remoteUser || 'root',
             keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null,
-            arch: bundleArch.value || null
+            arch: bundleArch.value || null,
+            engineVersion: bundleOptions.version.value || null
           }
-        : { arch: bundleArch.value || null },
+        : {
+            arch: bundleArch.value || null,
+            engineVersion: bundleOptions.version.value || null
+          },
       (event) => {
         autoInstallMessage.value = event?.message || '';
         const total = Number(event?.total) || 0;
@@ -344,43 +345,6 @@ const handleAutoInstall = async () => {
     ElMessage.error(`Docker 安装失败: ${errorText(e)}`);
   } finally {
     autoInstalling.value = false;
-  }
-};
-
-const handlePredownload = async () => {
-  if (predownloading.value || autoInstalling.value) return;
-  predownloading.value = true;
-  predownloadMessage.value = '正在检测目标主机架构';
-  predownloadPercent.value = 0;
-  try {
-    const response = await predownloadDockerBundle(
-      isRemote.value
-        ? {
-            host: props.host.address,
-            port: props.host.port || 22,
-            user: credential.value?.username || props.connection.remoteUser || 'root',
-            keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null,
-            arch: bundleArch.value || null
-          }
-        : { arch: bundleArch.value || null },
-      (event) => {
-        predownloadMessage.value = event?.message || '';
-        const total = Number(event?.total) || 0;
-        const downloaded = Number(event?.downloaded) || 0;
-        if (total > 0) {
-          predownloadPercent.value = Math.min(99, Math.round((downloaded / total) * 100));
-        }
-      }
-    );
-    predownloadPercent.value = 100;
-    predownloadMessage.value = `离线包已准备完成（${response?.arch || ''}），无网络时可直接一键安装`;
-    bundleOptions.markDownloaded(response?.arch, response?.sizeBytes);
-    ElMessage.success('离线包已准备完成');
-  } catch (e) {
-    predownloadMessage.value = '';
-    ElMessage.error(`提前下载失败: ${errorText(e)}`);
-  } finally {
-    predownloading.value = false;
   }
 };
 
@@ -512,7 +476,7 @@ watch(
 }
 
 .bundle-select {
-  width: 250px;
+  width: 290px;
 }
 
 .install-progress {

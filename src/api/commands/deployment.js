@@ -17,7 +17,8 @@ export async function installDockerEngineAuto(target = {}, onProgress) {
       user: target.user || null,
       keyPath: target.keyPath || null,
       mediaDir: target.mediaDir || null,
-      arch: target.arch || null
+      arch: target.arch || null,
+      engineVersion: target.engineVersion || null
     },
     onProgress
   );
@@ -31,20 +32,21 @@ export async function predownloadDockerBundle(target = {}, onProgress) {
       port: target.port ?? 22,
       user: target.user || null,
       keyPath: target.keyPath || null,
-      arch: target.arch || null
+      arch: target.arch || null,
+      engineVersion: target.engineVersion || null
     },
     onProgress
   );
 }
 
-export async function listDockerBundleArchitectures() {
-  return await invokeRead("list_docker_bundle_architectures");
+export async function listDockerBundleArchitectures(online = false) {
+  return await invokeRead("list_docker_bundle_architectures", { online });
 }
 
-export async function downloadDockerBundle(arch, savePath, onProgress) {
+export async function downloadDockerBundle(arch, version, savePath, onProgress) {
   return await invokeWithProgress(
     "download_docker_bundle",
-    { arch, savePath },
+    { arch, version, savePath },
     onProgress
   );
 }
