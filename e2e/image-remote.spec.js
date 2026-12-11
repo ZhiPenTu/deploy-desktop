@@ -77,6 +77,14 @@ test('远程分发页展示离线包来源、目标机镜像包状态与操作�
   await expect(rows.nth(1)).toContainText('api-1.2.0.tar');
   await expect(rows.nth(1)).toContainText('缺失');
 
+  // 标签页高度必须包含全部内容，否则后续进度卡片会盖在标签页内容上。
+  const overflow = await page.evaluate(() => {
+    const tabs = document.querySelector('.image-tabs').getBoundingClientRect();
+    const content = document.querySelector('.el-tabs__content').getBoundingClientRect();
+    return Math.round(content.bottom - tabs.bottom);
+  });
+  expect(overflow).toBeLessThanOrEqual(1);
+
   const actions = page.locator('.remote-card', { has: page.getByRole('heading', { name: '操作' }) });
   await expect(actions.getByRole('button', { name: '上传缺失离线包' })).toBeEnabled();
   await expect(actions.getByRole('button', { name: '仅导入未加载镜像' })).toBeEnabled();

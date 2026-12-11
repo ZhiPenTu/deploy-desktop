@@ -485,14 +485,11 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.image-tabs {
-  height: 100%;
-}
-
 .image-tabs :deep(.el-tabs__header) {
   margin-bottom: 18px;
 }
 
+/* 标签页高度跟随内容，避免内容溢出到后续进度卡片上造成遮挡。 */
 .image-tabs :deep(.el-tabs__content) {
   overflow: visible;
 }
