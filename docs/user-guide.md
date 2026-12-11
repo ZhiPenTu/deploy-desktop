@@ -275,12 +275,14 @@
 
 环境检测读取目标主机的系统资源、Docker、Compose 以及清单声明的服务端口。Docker 或 Compose 未就绪时不能继续；端口被占用时会列出占用情况，便于提前处理。
 
-Docker 或 Compose 未就绪时，「安装离线 Docker 与 Compose」提供两种准备方式：
+Docker 或 Compose 未就绪时，点击「一键安装」即可：应用会识别目标主机架构（AMD64 或 ARM64），准备对应的离线包、传到目标主机并完成安装，结束后自动重新检测。安装过程会显示当前阶段与每一步结果，失败时保留失败原因，便于定位。
+
+目标主机无法从本机传输离线包时，可展开「使用已上传的离线包」，按下面两种方式准备：
 
 - 「生成一体安装包」：选择目标架构（AMD64 或 ARM64），应用自动下载 Docker 引擎与 Compose 并组装为单个 `.tgz`。远程目标可直接上传并解压到离线介质目录的 `docker-engine`，本机目标可直接指向该压缩包安装。
 - 「下载离线包」：分别下载 Docker 官方安装包。Linux 包需自行放入离线介质目录的 `docker-engine`，并额外准备 `docker-compose` 单文件；Windows 与 macOS 安装包需要自行运行。
 
-一体安装包固定使用 Docker 24.0.9 与 Compose v2.24.7，安装脚本兼容 systemd、SysV init、SELinux、cgroup v1/v2，并在缺少 iptables 时自动关闭 Docker 的 iptables 管理。非 root 用户需要具备免密 sudo。下载完成不代表安装完成，也不会改变当前检测结果。
+一体安装包固定使用 Docker 24.0.9 与 Compose v2.24.7，安装脚本兼容 systemd、SysV init、SELinux、cgroup v1/v2，并在缺少 iptables 或启动失败时自动关闭 Docker 的 iptables 管理后重试；`/usr` 不可写时改用 `/usr/local/bin`。非 root 用户需要具备免密 sudo。下载完成不代表安装完成，也不会改变当前检测结果。
 
 ### 8.3 选择制品
 

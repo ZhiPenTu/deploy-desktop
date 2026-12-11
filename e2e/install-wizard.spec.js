@@ -181,7 +181,8 @@ test('离线 Docker 引擎可下载对应平台的安装包', async ({ page }) =
   await page.getByRole('button', { name: '下一步：检测环境' }).click();
 
   const environment = page.locator('.step-card').first();
-  await expect(environment.getByText('安装离线 Docker 与 Compose')).toBeVisible();
+  await expect(environment.getByRole('button', { name: '一键安装', exact: true })).toBeVisible();
+  await environment.getByText('使用已上传的离线包').click();
   await environment.getByRole('button', { name: '下载离线包', exact: true }).click();
 
   const dialog = page.getByRole('dialog', { name: '下载 Docker 离线包' });
@@ -232,6 +233,7 @@ test('一体安装包可选择 AMD64 与 ARM64 并生成离线包', async ({ pag
   await page.getByRole('button', { name: '下一步：检测环境' }).click();
 
   const environment = page.locator('.step-card').first();
+  await environment.getByText('使用已上传的离线包').click();
   await environment.getByRole('button', { name: '生成一体安装包', exact: true }).click();
 
   const dialog = page.getByRole('dialog', { name: '准备 Docker 一体安装包' });
@@ -268,11 +270,40 @@ test('一体安装包按目标主机架构预选 ARM64', async ({ page }) => {
   await page.getByRole('button', { name: '下一步：检测环境' }).click();
 
   const environment = page.locator('.step-card').first();
+  await environment.getByText('使用已上传的离线包').click();
   await environment.getByRole('button', { name: '生成一体安装包', exact: true }).click();
 
   const dialog = page.getByRole('dialog', { name: '准备 Docker 一体安装包' });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole('radio', { name: 'ARM64（aarch64）' })).toBeChecked();
+});
+
+test('一键安装自动完成 Docker 与 Compose 安装并重新检测', async ({ page }) => {
+  const problems = [];
+  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
+
+  await useDesktopBackend(page, {
+    hosts: [localHost],
+    projects: [localProject],
+    activeProjectId: localProject.id,
+    localEnv: offlineEnv
+  });
+  await openWizard(page);
+  await page.getByRole('button', { name: '下一步：检测环境' }).click();
+
+  const environment = page.locator('.step-card').first();
+  await environment.getByRole('button', { name: '一键安装', exact: true }).click();
+  await page.getByRole('button', { name: '开始安装' }).click();
+
+  await expect(environment.locator('.step-list')).toContainText('Docker 守护进程运行正常');
+  await expect(environment.locator('.status-row')).toContainText('Docker 正常运行');
+  await expect(environment.locator('.status-row')).toContainText('Compose 已安装');
+
+  const call = await page.evaluate(() =>
+    window.__deployTestCalls.find((item) => item.command === 'install_docker_engine_auto')
+  );
+  expect(call.args).toMatchObject({ host: null, port: 22 });
+  expect(problems).toEqual([]);
 });
 
 const demoPreparedBundle = {

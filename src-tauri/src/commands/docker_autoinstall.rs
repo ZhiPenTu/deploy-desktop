@@ -1,0 +1,366 @@
+//! 一键安装 Docker 与 Compose。
+//!
+//! 目标主机缺少 Docker 时，界面只需要一次点击：这里负责探测目标架构、准备对应
+//! 架构的离线包、上传到目标机并解压，最后执行安装脚本。下载地址与版本沿用
+//! `docker_bundle` 的固定来源，前端不参与任何地址拼装。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Serialize;
+use tauri::ipc::Channel;
+
+use super::docker_bundle::{
+    bundle_archive_is_complete, download_docker_bundle_blocking,
+    upload_docker_bundle_with_progress, DockerBundleProgress, COMPOSE_VERSION, ENGINE_VERSION,
+};
+use super::docker_engine::{DockerInstallResult, DockerInstallStep};
+
+/// 目标机缺少免密 sudo 时，安装脚本会直接失败，这里提前给出可执行的提示。
+const REMOTE_MEDIA_DIR: &str = "/opt/deploy-media";
+
+pub(crate) type ProgressSink = Arc<dyn Fn(&DockerAutoInstallProgress) + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerAutoInstallProgress {
+    /// detect | download | upload | install | done
+    pub stage: String,
+    pub message: String,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerAutoInstallResult {
+    pub success: bool,
+    pub arch: String,
+    pub steps: Vec<DockerInstallStep>,
+    pub docker_version: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[tauri::command]
+pub async fn install_docker_engine_auto(
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    key_path: Option<String>,
+    media_dir: Option<String>,
+    on_event: Channel<DockerAutoInstallProgress>,
+) -> Result<DockerAutoInstallResult, String> {
+    crate::commands::blocking::run(move || {
+        let sink: ProgressSink = Arc::new(move |progress: &DockerAutoInstallProgress| {
+            let _ = on_event.send(progress.clone());
+        });
+        install_docker_engine_auto_blocking(
+            host,
+            port,
+            user,
+            key_path,
+            media_dir,
+            sink,
+        )
+    })
+    .await
+}
+
+pub(crate) fn install_docker_engine_auto_blocking(
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    key_path: Option<String>,
+    media_dir: Option<String>,
+    on_event: ProgressSink,
+) -> Result<DockerAutoInstallResult, String> {
+    let remote = host.as_deref().map(str::trim).filter(|value| !value.is_empty());
+
+    on_event(&DockerAutoInstallProgress {
+        stage: "detect".to_string(),
+        message: "正在检测目标主机架构".to_string(),
+        downloaded: 0,
+        total: 0,
+    });
+    // 远程探测一次拿到架构与可写目录，避免非 root 用户上传到无权限的位置。
+    let mut remote_media_dir = String::new();
+    let arch = match remote {
+        Some(address) => {
+            let probe = probe_remote(
+                address,
+                port.unwrap_or(22),
+                user.as_deref().unwrap_or("root"),
+                key_path.clone(),
+            )?;
+            remote_media_dir = probe.media_dir;
+            probe.arch
+        }
+        None => normalize_arch(std::env::consts::ARCH).ok_or_else(|| {
+            format!(
+                "当前系统架构 {} 不在支持范围，仅提供 x86_64 与 aarch64 安装包",
+                std::env::consts::ARCH
+            )
+        })?,
+    };
+
+    let archive = prepare_bundle(&arch, &on_event)?;
+
+    match remote {
+        Some(address) => {
+            let port = port.unwrap_or(22);
+            let user = user.clone().unwrap_or_else(|| "root".to_string());
+            on_event(&DockerAutoInstallProgress {
+                stage: "upload".to_string(),
+                message: "正在上传离线包到目标主机".to_string(),
+                downloaded: 0,
+                total: archive_size(&archive),
+            });
+            let directory = upload_docker_bundle_with_progress(
+                address.to_string(),
+                port,
+                user.clone(),
+                key_path.clone(),
+                archive.to_string_lossy().to_string(),
+                resolve_media_dir(media_dir.as_deref(), &remote_media_dir),
+                Some(Box::new({
+                    let sink = Arc::clone(&on_event);
+                    let total = archive_size(&archive);
+                    move |sent: u64| {
+                        sink(&DockerAutoInstallProgress {
+                            stage: "upload".to_string(),
+                            message: "正在上传离线包到目标主机".to_string(),
+                            downloaded: sent,
+                            total,
+                        });
+                    }
+                })),
+            )?;
+            on_event(&DockerAutoInstallProgress {
+                stage: "install".to_string(),
+                message: "正在目标主机安装 Docker 与 Compose".to_string(),
+                downloaded: 0,
+                total: 0,
+            });
+            let result = crate::commands::remote_ssh::install_remote_docker_engine_blocking(
+                address.to_string(),
+                port,
+                user,
+                key_path,
+                directory.trim_end_matches("/docker-engine").to_string(),
+            )?;
+            finish(result, arch, &on_event)
+        }
+        None => {
+            on_event(&DockerAutoInstallProgress {
+                stage: "install".to_string(),
+                message: "正在本机安装 Docker 与 Compose".to_string(),
+                downloaded: 0,
+                total: 0,
+            });
+            let result = crate::commands::docker_engine::install_offline_docker_engine_blocking(
+                archive.to_string_lossy().to_string(),
+            )?;
+            finish(result, arch, &on_event)
+        }
+    }
+}
+
+fn finish(
+    result: DockerInstallResult,
+    arch: String,
+    on_event: &ProgressSink,
+) -> Result<DockerAutoInstallResult, String> {
+    on_event(&DockerAutoInstallProgress {
+        stage: "done".to_string(),
+        message: if result.success {
+            "安装完成".to_string()
+        } else {
+            result
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "安装未完成".to_string())
+        },
+        downloaded: 0,
+        total: 0,
+    });
+    Ok(DockerAutoInstallResult {
+        success: result.success,
+        arch,
+        steps: result.steps,
+        docker_version: result.docker_version,
+        error_message: result.error_message,
+    })
+}
+
+struct RemoteProbe {
+    arch: String,
+    media_dir: String,
+}
+
+/// 一次 SSH 探测拿到架构与可写的介质目录。
+fn probe_remote(
+    host: &str,
+    port: u16,
+    user: &str,
+    key_path: Option<String>,
+) -> Result<RemoteProbe, String> {
+    let key = crate::commands::remote_ssh::resolve_existing_key(key_path, host)?;
+    let output = crate::commands::remote_ssh::run_ssh_script(
+        host,
+        port,
+        user,
+        key.as_deref(),
+        probe_script(),
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(crate::commands::remote_ssh::explain_ssh_failure(
+            &stderr,
+            key.as_deref(),
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let value = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("ARCH="))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let arch = normalize_arch(&value).ok_or_else(|| {
+        format!("目标主机架构 {value} 不在支持范围，仅提供 x86_64 与 aarch64 安装包")
+    })?;
+    let media_dir = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("MEDIA_DIR="))
+        .map(|value| value.trim().to_string())
+        .filter(|value| value.starts_with('/'))
+        .unwrap_or_else(|| REMOTE_MEDIA_DIR.to_string());
+    Ok(RemoteProbe { arch, media_dir })
+}
+
+fn probe_script() -> &'static str {
+    "echo \"ARCH=$(uname -m 2>/dev/null || echo unknown)\"\n\
+     if [ \"$(id -u)\" = 0 ]; then\n\
+     echo \"MEDIA_DIR=/opt/deploy-media\"\n\
+     else\n\
+     echo \"MEDIA_DIR=$HOME/deploy-media\"\n\
+     fi\n"
+}
+
+pub(crate) fn normalize_arch(raw: &str) -> Option<String> {
+    match raw.trim().to_lowercase().as_str() {
+        "x86_64" | "amd64" => Some("x86_64".to_string()),
+        "aarch64" | "arm64" => Some("aarch64".to_string()),
+        _ => None,
+    }
+}
+
+/// 复用本机已生成的离线包，缺失或不完整时重新下载。
+fn prepare_bundle(
+    arch: &str,
+    on_event: &ProgressSink,
+) -> Result<PathBuf, String> {
+    let directory = bundle_cache_dir()?;
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("无法创建离线包缓存目录：{error}"))?;
+    let archive = directory.join(format!("docker-bundle-{arch}.tgz"));
+    if bundle_archive_is_complete(&archive) {
+        on_event(&DockerAutoInstallProgress {
+            stage: "download".to_string(),
+            message: "已找到本机缓存的离线包".to_string(),
+            downloaded: archive_size(&archive),
+            total: archive_size(&archive),
+        });
+        return Ok(archive);
+    }
+    let _ = std::fs::remove_file(&archive);
+    on_event(&DockerAutoInstallProgress {
+        stage: "download".to_string(),
+        message: format!("正在下载 Docker {ENGINE_VERSION} 与 Compose {COMPOSE_VERSION}"),
+        downloaded: 0,
+        total: 0,
+    });
+    let sink = Arc::clone(on_event);
+    let progress_sink = move |progress: &DockerBundleProgress| {
+            let message = match progress.part.as_str() {
+                "compose" => "正在下载 Docker Compose".to_string(),
+                "engine" => "正在下载 Docker 引擎".to_string(),
+                _ => "正在准备离线包".to_string(),
+            };
+            sink(&DockerAutoInstallProgress {
+                stage: "download".to_string(),
+                message,
+                downloaded: progress.downloaded,
+                total: progress.total,
+            })
+    };
+    let result = download_docker_bundle_blocking(
+        arch.to_string(),
+        archive.to_string_lossy().to_string(),
+        &progress_sink,
+    )?;
+    Ok(PathBuf::from(result.path))
+}
+
+fn bundle_cache_dir() -> Result<PathBuf, String> {
+    let base = dirs::cache_dir()
+        .or_else(dirs::data_dir)
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| "无法确定离线包缓存目录".to_string())?;
+    Ok(base.join("deploy-desktop").join("docker-bundles"))
+}
+
+fn archive_size(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// 远程介质目录必须是绝对路径；未填写时使用目标机探测到的可写目录。
+fn resolve_media_dir(raw: Option<&str>, fallback: &str) -> String {
+    let trimmed = raw.unwrap_or("").trim().trim_end_matches('/');
+    if trimmed.is_empty() || !trimmed.starts_with('/') || trimmed.contains(['\0', '\n', '\r']) {
+        let probed = fallback.trim().trim_end_matches('/');
+        return if probed.starts_with('/') {
+            probed.to_string()
+        } else {
+            REMOTE_MEDIA_DIR.to_string()
+        };
+    }
+    trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_reported_architectures() {
+        assert_eq!(normalize_arch("x86_64").as_deref(), Some("x86_64"));
+        assert_eq!(normalize_arch("AMD64").as_deref(), Some("x86_64"));
+        assert_eq!(normalize_arch("aarch64").as_deref(), Some("aarch64"));
+        assert_eq!(normalize_arch("arm64").as_deref(), Some("aarch64"));
+        assert_eq!(normalize_arch("loongarch64"), None);
+    }
+
+    #[test]
+    fn falls_back_to_fixed_remote_media_directory() {
+        assert_eq!(resolve_media_dir(None, ""), REMOTE_MEDIA_DIR);
+        assert_eq!(resolve_media_dir(Some("  "), ""), REMOTE_MEDIA_DIR);
+        assert_eq!(resolve_media_dir(Some("relative/dir"), ""), REMOTE_MEDIA_DIR);
+        assert_eq!(resolve_media_dir(Some("/home/docker/"), ""), "/home/docker");
+        assert_eq!(
+            resolve_media_dir(None, "/home/deploy/deploy-media"),
+            "/home/deploy/deploy-media"
+        );
+    }
+
+    #[test]
+    fn probe_script_reports_arch_and_writable_directory() {
+        let script = probe_script();
+        assert!(script.contains("ARCH=$(uname -m"));
+        assert!(script.contains("MEDIA_DIR=/opt/deploy-media"));
+        assert!(script.contains("MEDIA_DIR=$HOME/deploy-media"));
+        for line in script.lines() {
+            assert!(!line.starts_with(' '), "探测脚本不应带缩进：{line}");
+        }
+    }
+}

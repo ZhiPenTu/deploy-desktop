@@ -8,6 +8,11 @@
 # cgroup、iptables 缺失等国产 Linux 常见环境中给出可用的默认配置。
 set -eu
 
+# SSH 非登录 shell 的 PATH 往往缺少 /usr/sbin，国产系统上会把 modprobe、sysctl、
+# restorecon、usermod 等误判为缺失。
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+export PATH
+
 ENGINE_DIR=${ENGINE_DIR:-${1:-}}
 if [ -z "$ENGINE_DIR" ]; then
   ENGINE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -23,7 +28,13 @@ fail() {
   exit "${3:-1}"
 }
 
-[ -d "$ENGINE_DIR" ] || fail 0 "未找到离线安装目录: $ENGINE_DIR" 3
+[ -d "$ENGINE_DIR" ] || fail 0 "未找到离线安装目录: $ENGINE_DIR。请改用一键安装，或先把离线包上传到该目录" 3
+
+# 兼容调用方传入介质根目录、实际内容在 docker-engine 子目录的情况。
+if ! ls "$ENGINE_DIR"/docker-*.tgz >/dev/null 2>&1 && [ ! -d "$ENGINE_DIR/docker" ] \
+  && [ ! -f "$ENGINE_DIR/dockerd" ] && [ -d "$ENGINE_DIR/docker-engine" ]; then
+  ENGINE_DIR=$ENGINE_DIR/docker-engine
+fi
 
 if [ "$(id -u)" -eq 0 ]; then
   SUDO=
@@ -60,6 +71,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if [ -n "$TGZ" ]; then
+  command -v tar >/dev/null 2>&1 || fail 1 "目标主机缺少 tar 命令，无法解压安装包" 5
   TMP=$(mktemp -d 2>/dev/null || mktemp -d -t docker-engine)
   tar -xzf "$TGZ" -C "$TMP" || fail 1 "解压 Docker 安装包失败" 5
   if [ -d "$TMP/docker" ]; then
@@ -118,20 +130,30 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 # 5. 安装 Docker 与 Compose 二进制。
-as_root mkdir -p /usr/bin /usr/local/bin /usr/libexec/docker/cli-plugins /usr/local/lib/docker/cli-plugins
+# 部分国产系统把 /usr 挂载为只读或加了不可变属性，先探测可写目录再落盘。
+BIN_DIR=/usr/bin
+if ! as_root sh -c 'touch /usr/bin/.deploy-docker-probe' 2>/dev/null; then
+  BIN_DIR=/usr/local/bin
+fi
+as_root rm -f /usr/bin/.deploy-docker-probe >/dev/null 2>&1 || true
+as_root mkdir -p "$BIN_DIR" /usr/local/bin /usr/libexec/docker/cli-plugins \
+  /usr/local/lib/docker/cli-plugins /usr/lib/docker/cli-plugins
 # 不使用 cp -a：它会把临时目录的 SELinux 上下文一起带到 /usr/bin，
 # 在 enforcing 的麒麟/统信/openEuler 上会导致 dockerd 无法执行。
-as_root cp -Rf "$SRC/." /usr/bin/
+as_root cp -Rf "$SRC/." "$BIN_DIR/"
 for binary in docker dockerd containerd containerd-shim-runc-v2 ctr docker-init docker-proxy runc; do
-  if [ -f "/usr/bin/$binary" ]; then
-    as_root chmod 0755 "/usr/bin/$binary"
+  if [ -f "$BIN_DIR/$binary" ]; then
+    as_root chmod 0755 "$BIN_DIR/$binary"
   fi
 done
 if command -v restorecon >/dev/null 2>&1; then
-  as_root restorecon -R /usr/bin /usr/local/bin /usr/libexec/docker /usr/local/lib/docker >/dev/null 2>&1 || true
+  as_root restorecon -R "$BIN_DIR" /usr/local/bin /usr/libexec/docker /usr/local/lib/docker \
+    /usr/lib/docker >/dev/null 2>&1 || true
 fi
-as_root chown root:root /usr/bin/docker /usr/bin/dockerd >/dev/null 2>&1 || true
-step 3 success "Docker 核心二进制已安装到 /usr/bin"
+as_root chown root:root "$BIN_DIR/docker" "$BIN_DIR/dockerd" >/dev/null 2>&1 || true
+DOCKER_BIN=$BIN_DIR/docker
+DOCKERD_BIN=$BIN_DIR/dockerd
+step 3 success "Docker 核心二进制已安装到 $BIN_DIR"
 
 if [ -f "$ENGINE_DIR/docker-compose" ]; then
   as_root cp -f "$ENGINE_DIR/docker-compose" /usr/local/bin/docker-compose
@@ -140,6 +162,9 @@ if [ -f "$ENGINE_DIR/docker-compose" ]; then
   as_root chmod 0755 /usr/libexec/docker/cli-plugins/docker-compose
   as_root cp -f "$ENGINE_DIR/docker-compose" /usr/local/lib/docker/cli-plugins/docker-compose
   as_root chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose
+  as_root mkdir -p /usr/lib/docker/cli-plugins
+  as_root cp -f "$ENGINE_DIR/docker-compose" /usr/lib/docker/cli-plugins/docker-compose
+  as_root chmod 0755 /usr/lib/docker/cli-plugins/docker-compose
   step 4 success "Docker Compose 已安装到 CLI 插件目录"
 else
   step 4 success "离线目录未包含 Docker Compose，跳过"
@@ -150,7 +175,10 @@ if [ -f /etc/docker/daemon.json ]; then
   step 5 success "已保留现有 /etc/docker/daemon.json"
 else
   IPTABLES=true
-  if ! command -v iptables >/dev/null 2>&1; then
+  # 非登录 shell 的 PATH 常常不含 /usr/sbin，国产系统上容易误判为缺失。
+  if ! command -v iptables >/dev/null 2>&1 \
+    && [ ! -x /usr/sbin/iptables ] && [ ! -x /sbin/iptables ] \
+    && [ ! -x /usr/sbin/iptables-nft ] && [ ! -x /sbin/iptables-nft ]; then
     IPTABLES=false
   fi
   as_root mkdir -p /etc/docker
@@ -173,12 +201,25 @@ EOF
 fi
 
 # 7. 注册并启动服务。优先 systemd，缺失时回退到 SysV init 脚本。
+collect_logs() {
+  if command -v journalctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    as_root journalctl -u docker -n 20 --no-pager 2>/dev/null | tail -n 20
+  fi
+  if [ -f /var/log/docker.log ]; then
+    tail -n 20 /var/log/docker.log 2>/dev/null
+  fi
+}
+
+needs_iptables_fallback() {
+  collect_logs | grep -Eqi 'iptables|nftables|firewalld|failed to create.*chain|operation not permitted'
+}
+
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   if [ -f /etc/systemd/system/docker.service ]; then
     as_root cp -f /etc/systemd/system/docker.service \
       /etc/systemd/system/docker.service.deploy-desktop.bak >/dev/null 2>&1 || true
   fi
-  cat <<'UNIT' | as_root tee /etc/systemd/system/docker.service >/dev/null
+  cat <<UNIT | as_root tee /etc/systemd/system/docker.service >/dev/null
 [Unit]
 Description=Docker Application Container Engine
 Documentation=https://docs.docker.com
@@ -187,8 +228,8 @@ Wants=network-online.target
 
 [Service]
 Type=notify
-ExecStart=/usr/bin/dockerd
-ExecReload=/bin/kill -s HUP $MAINPID
+ExecStart=$DOCKERD_BIN
+ExecReload=/bin/kill -s HUP \$MAINPID
 TimeoutSec=0
 RestartSec=2
 Restart=always
@@ -205,12 +246,33 @@ WantedBy=multi-user.target
 UNIT
   as_root systemctl daemon-reload
   as_root systemctl enable docker >/dev/null 2>&1 || true
-  as_root systemctl restart docker \
-    || fail 7 "启动 Docker 服务失败，请执行 journalctl -u docker 查看日志" 7
-  step 6 success "systemd 服务已启动"
+  if as_root systemctl restart docker; then
+    step 6 success "systemd 服务已启动"
+  elif needs_iptables_fallback; then
+    as_root mkdir -p /etc/systemd/system/docker.service.d
+    cat <<DROPIN | as_root tee /etc/systemd/system/docker.service.d/deploy-desktop.conf >/dev/null
+[Service]
+ExecStart=
+ExecStart=$DOCKERD_BIN --iptables=false
+DROPIN
+    as_root systemctl daemon-reload
+    if as_root systemctl restart docker; then
+      step 6 success "systemd 服务已启动（已关闭 iptables 管理）"
+    else
+      collect_logs >&2 || true
+      fail 7 "启动 Docker 服务失败，已关闭 iptables 管理后重试仍未成功" 7
+    fi
+  else
+    collect_logs >&2 || true
+    fail 7 "启动 Docker 服务失败，请查看上方日志" 7
+  fi
 else
-  cat <<'INIT' | as_root tee /etc/init.d/docker >/dev/null
+  cat <<EOF | as_root tee /etc/init.d/docker >/dev/null
 #!/bin/sh
+DOCKERD=$DOCKERD_BIN
+DOCKER=$DOCKER_BIN
+EOF
+  cat <<'INIT' | as_root tee -a /etc/init.d/docker >/dev/null
 ### BEGIN INIT INFO
 # Provides:          docker
 # Required-Start:    $network $remote_fs
@@ -227,12 +289,13 @@ start() {
     running=1
   else
     rm -f "$PIDFILE"
-    nohup /usr/bin/dockerd >>/var/log/docker.log 2>&1 &
+    # DOCKERD 可能带附加参数（如 --iptables=false），因此不做整体引用。
+    nohup $DOCKERD >>/var/log/docker.log 2>&1 &
     running=0
   fi
   count=0
   while [ "$count" -lt 30 ]; do
-    if [ -S /var/run/docker.sock ] && /usr/bin/docker info >/dev/null 2>&1; then
+    if [ -S /var/run/docker.sock ] && "$DOCKER" info >/dev/null 2>&1; then
       return 0
     fi
     count=$((count + 1))
@@ -273,8 +336,22 @@ INIT
   fi
   as_root /etc/init.d/docker stop >/dev/null 2>&1 || true
   sleep 1
-  as_root /etc/init.d/docker start || fail 7 "启动 Docker 服务失败，请查看 /var/log/docker.log" 7
-  step 6 success "已通过 init 脚本启动 Docker"
+  if as_root /etc/init.d/docker start; then
+    step 6 success "已通过 init 脚本启动 Docker"
+  elif needs_iptables_fallback; then
+    as_root sed -i "s#^DOCKERD=.*#DOCKERD=\"$DOCKERD_BIN --iptables=false\"#" /etc/init.d/docker >/dev/null 2>&1 || true
+    as_root /etc/init.d/docker stop >/dev/null 2>&1 || true
+    sleep 1
+    if as_root /etc/init.d/docker start; then
+      step 6 success "已通过 init 脚本启动 Docker（已关闭 iptables 管理）"
+    else
+      collect_logs >&2 || true
+      fail 7 "启动 Docker 服务失败，已关闭 iptables 管理后重试仍未成功" 7
+    fi
+  else
+    collect_logs >&2 || true
+    fail 7 "启动 Docker 服务失败，请查看上方日志" 7
+  fi
 fi
 
 # 8. 用户组：非 root 用户加入 docker 组，当前会话仍可能需要重新登录。
@@ -287,19 +364,20 @@ fi
 
 # 9. 验证。非 root 且尚未重新登录时，优先用免密 sudo 访问 daemon。
 sleep 2
-DOCKER_CMD=docker
-if ! docker info >/dev/null 2>&1 && [ -n "$SUDO" ]; then
-  DOCKER_CMD="$SUDO docker"
+DOCKER_CMD=$DOCKER_BIN
+if ! "$DOCKER_BIN" info >/dev/null 2>&1 && [ -n "$SUDO" ]; then
+  DOCKER_CMD="$SUDO $DOCKER_BIN"
 fi
 if ! $DOCKER_CMD info >/dev/null 2>&1; then
-  fail 8 "Docker 已安装但守护进程未就绪，请执行 journalctl -u docker 或查看 /var/log/docker.log" 8
+  collect_logs >&2 || true
+  fail 8 "Docker 已安装但守护进程未就绪" 8
 fi
 step 7 success "Docker 守护进程运行正常: $($DOCKER_CMD --version 2>/dev/null | head -n 1)"
 
 if $DOCKER_CMD compose version >/dev/null 2>&1; then
   step 8 success "Docker Compose 可用: $($DOCKER_CMD compose version 2>/dev/null | head -n 1)"
-elif command -v docker-compose >/dev/null 2>&1; then
-  step 8 success "Docker Compose 可用: $(docker-compose --version 2>/dev/null | head -n 1)"
+elif [ -x /usr/local/bin/docker-compose ]; then
+  step 8 success "Docker Compose 可用: $(/usr/local/bin/docker-compose --version 2>/dev/null | head -n 1)"
 else
   fail 8 "Docker Compose 未生效，请确认离线目录包含 docker-compose" 8
 fi

@@ -226,6 +226,41 @@ export async function useDesktopBackend(
             };
           case 'upload_docker_bundle':
             return `${args.remoteDir}/docker-engine`;
+          case 'install_docker_engine_auto': {
+            const steps = [
+              { step: '1', status: 'success', message: '已找到 Docker 静态二进制包' },
+              { step: '2', status: 'success', message: '架构校验通过: x86_64' },
+              { step: '7', status: 'success', message: 'Docker 守护进程运行正常: Docker version 24.0.9' },
+              { step: '8', status: 'success', message: 'Docker Compose 可用: Docker Compose version v2.24.7' }
+            ];
+            if (state.localEnv) {
+              state.localEnv = {
+                ...state.localEnv,
+                docker_installed: true,
+                docker_running: true,
+                compose_installed: true,
+                is_ready: true,
+                issues: []
+              };
+            }
+            if (state.remoteEnv) {
+              state.remoteEnv = {
+                ...state.remoteEnv,
+                docker_installed: true,
+                docker_running: true,
+                compose_installed: true,
+                is_ready: true,
+                issues: []
+              };
+            }
+            return {
+              success: true,
+              arch: 'x86_64',
+              steps,
+              dockerVersion: 'Docker version 24.0.9',
+              errorMessage: null
+            };
+          }
           case 'get_containers_status':
             return state.containers.map((item) => ({ ...item }));
           case 'get_remote_containers_status':

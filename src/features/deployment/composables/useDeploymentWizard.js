@@ -209,9 +209,15 @@ export function useDeploymentWizard(config, emit) {
     envError,
     checkingEnv,
     installingDocker,
+    autoInstalling,
+    autoInstallMessage,
+    autoInstallPercent,
+    autoInstallSteps,
+    autoInstallError,
     environmentReady,
     checkEnvironment,
-    installDocker
+    installDocker,
+    autoInstallDocker
   } = environment;
 
   const busy = computed(
@@ -220,6 +226,7 @@ export function useDeploymentWizard(config, emit) {
       settingKey.value ||
       checkingEnv.value ||
       installingDocker.value ||
+      autoInstalling.value ||
       artifactBusy.value ||
       checkingReview.value ||
       importingImages.value ||
@@ -253,7 +260,7 @@ export function useDeploymentWizard(config, emit) {
 
   // Read-only SSH checks may continue after leaving; destructive work keeps its guard.
   const navigationBlocked = computed(() => settingKey.value ||
-    installingDocker.value || artifactBusy.value || importingImages.value ||
+    installingDocker.value || autoInstalling.value || artifactBusy.value || importingImages.value ||
     executing.value || preflighting.value);
   watch(navigationBlocked, (value) => emit('busy-change', value), { flush: 'sync' });
 
@@ -863,5 +870,5 @@ export function useDeploymentWizard(config, emit) {
 
   const { progressStep, progressPercent, progressMessage, elapsedText } = executionFeedback;
 
-  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, installingDocker, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, installDocker, nextStep, previousStep, loadReview, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
+  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, installingDocker, autoInstalling, autoInstallMessage, autoInstallPercent, autoInstallSteps, autoInstallError, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, installDocker, autoInstallDocker, nextStep, previousStep, loadReview, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
 }

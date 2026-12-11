@@ -108,17 +108,31 @@
       <div v-if="!env.docker_running || !env.compose_installed" class="install-prompt">
         <el-alert
           title="Docker 或 Compose 未就绪"
-          description="可使用离线一体安装包安装 Docker 引擎与 Compose，支持 systemd、SysV 与 SELinux 环境。"
+          description="一键安装会自动识别主机架构，准备对应的 Docker 与 Compose 离线包并完成安装。"
           type="warning"
           show-icon
           :closable="false"
         />
         <div class="install-action">
-          <el-button :disabled="installing" @click="bundleVisible = true">生成一体安装包</el-button>
-          <el-button type="primary" :loading="installing" @click="handleInstallDocker()">
-            执行离线安装 Docker 引擎
+          <el-button type="primary" :loading="autoInstalling" :disabled="installing" @click="handleAutoInstall">
+            一键安装 Docker 与 Compose
+          </el-button>
+          <el-button :disabled="installing || autoInstalling" @click="bundleVisible = true">
+            使用已上传的离线包
           </el-button>
         </div>
+        <div v-if="autoInstalling || autoInstallMessage" class="install-progress">
+          <el-progress :percentage="autoInstallPercent" />
+          <p class="hint">{{ autoInstallMessage }}</p>
+        </div>
+        <ul v-if="autoInstallSteps.length" class="install-steps">
+          <li v-for="(item, index) in autoInstallSteps" :key="index">
+            <el-tag size="small" :type="item.status === 'failed' ? 'danger' : 'success'">
+              {{ item.status === 'failed' ? '失败' : '完成' }}
+            </el-tag>
+            <span>{{ item.message }}</span>
+          </li>
+        </ul>
       </div>
     </div>
 
@@ -197,6 +211,7 @@ import {
 import { ElMessage } from 'element-plus';
 import {
   checkLocalEnv,
+  installDockerEngineAuto,
   installOfflineDockerEngine,
   checkRemoteEnv,
   installRemoteDockerEngine
@@ -222,6 +237,10 @@ defineEmits(['go-hosts']);
 const isRemote = computed(() => props.host?.kind !== 'local');
 const loading = ref(false);
 const installing = ref(false);
+const autoInstalling = ref(false);
+const autoInstallMessage = ref('');
+const autoInstallPercent = ref(0);
+const autoInstallSteps = ref([]);
 const bundleVisible = ref(false);
 const env = ref(null);
 const readError = ref('');
@@ -267,6 +286,48 @@ const fetchEnv = async () => {
       : '无法读取本机状态，请检查 Docker 和部署目录后重试。';
   } finally {
     if (envRequests.isCurrent(ticket)) loading.value = false;
+  }
+};
+
+const handleAutoInstall = async () => {
+  autoInstalling.value = true;
+  autoInstallSteps.value = [];
+  autoInstallMessage.value = '正在检测目标主机架构';
+  autoInstallPercent.value = 0;
+  try {
+    const response = await installDockerEngineAuto(
+      isRemote.value
+        ? {
+            host: props.host.address,
+            port: props.host.port || 22,
+            user: credential.value?.username || props.connection.remoteUser || 'root',
+            keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null,
+            mediaDir: props.connection.mediaDir || null
+          }
+        : { mediaDir: props.connection.mediaDir || null },
+      (event) => {
+        autoInstallMessage.value = event?.message || '';
+        const total = Number(event?.total) || 0;
+        const downloaded = Number(event?.downloaded) || 0;
+        if (total > 0) {
+          autoInstallPercent.value = Math.min(99, Math.round((downloaded / total) * 100));
+        }
+      }
+    );
+    autoInstallSteps.value = response?.steps || [];
+    if (!response?.success) {
+      const failed = (response?.steps || []).find((step) => step.status === 'failed');
+      ElMessage.error(failed?.message || response?.errorMessage || 'Docker 安装未完成');
+      return;
+    }
+    autoInstallPercent.value = 100;
+    autoInstallMessage.value = '安装完成，正在重新检查';
+    ElMessage.success('Docker 与 Compose 安装完成');
+    await fetchEnv();
+  } catch (e) {
+    ElMessage.error(`Docker 安装失败: ${errorText(e)}`);
+  } finally {
+    autoInstalling.value = false;
   }
 };
 
@@ -429,6 +490,30 @@ watch(
 
 .install-action {
   margin-top: 14px;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.install-progress {
+  margin-top: 14px;
+}
+
+.install-steps {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.install-steps li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
 }
 
 .issues-list {

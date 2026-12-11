@@ -40,53 +40,71 @@
           {{ safeText(issue) }}
         </li>
       </ul>
-      <el-collapse v-if="!environmentReady" class="optional-panel">
-        <el-collapse-item name="docker">
-          <template #title>
-            <div class="collapse-title">
-              <span>安装离线 Docker 与 Compose</span>
-              <el-button
-                link
-                type="primary"
-                size="small"
+      <div v-if="!environmentReady" class="auto-install">
+        <div class="auto-install-head">
+          <div>
+            <strong>一键安装 Docker 与 Compose</strong>
+            <p class="field-hint">
+              自动识别{{ isRemote ? '目标主机' : '本机' }}架构，准备对应的离线包并完成安装，无需手动准备安装包。
+            </p>
+          </div>
+          <el-button
+            type="primary"
+            :loading="autoInstalling"
+            :disabled="busy"
+            @click="emit('auto-install')"
+          >
+            一键安装
+          </el-button>
+        </div>
+        <el-collapse class="optional-panel">
+          <el-collapse-item name="docker" title="使用已上传的离线包">
+            <p class="field-hint">
+              填写{{ isRemote ? '目标主机' : '本机' }}上已存放离线包的目录，目录中的 docker-engine
+              需包含 Docker 与 Compose。
+            </p>
+            <div class="input-row">
+              <el-input
+                :model-value="mediaDir"
+                placeholder="离线包所在目录"
                 :disabled="busy"
-                @click.stop="bundleVisible = true"
+                @update:model-value="(value) => emit('update:media-dir', value)"
+              />
+              <el-button
+                :loading="installingDocker"
+                :disabled="!mediaDir || busy"
+                @click="emit('install-docker')"
               >
-                生成一体安装包
+                安装并重新检测
               </el-button>
-              <el-button
-                link
-                type="primary"
-                size="small"
-                :disabled="busy"
-                @click.stop="downloadVisible = true"
-              >
+            </div>
+            <div class="action-row">
+              <el-button :disabled="busy" @click="bundleVisible = true">生成一体安装包</el-button>
+              <el-button :disabled="busy" @click="downloadVisible = true">
                 <el-icon><Download /></el-icon>
                 <span>下载离线包</span>
               </el-button>
             </div>
-          </template>
-          <p class="field-hint">
-            请填写{{ isRemote ? '目标主机' : '本机' }}上的离线介质目录，目录中的 docker-engine
-            需包含 Docker 与 Compose。也可先生成一体安装包，再上传到该目录。
-          </p>
-          <div class="input-row">
-            <el-input
-              :model-value="mediaDir"
-              placeholder="离线介质目录"
-              :disabled="busy"
-              @update:model-value="(value) => emit('update:media-dir', value)"
-            />
-            <el-button
-              :loading="installingDocker"
-              :disabled="!mediaDir || busy"
-              @click="emit('install-docker')"
-            >
-              安装并重新检测
-            </el-button>
-          </div>
-        </el-collapse-item>
-      </el-collapse>
+          </el-collapse-item>
+        </el-collapse>
+      </div>
+      <div
+        v-if="autoInstalling || autoInstallMessage || autoInstallSteps.length"
+        class="auto-install-result"
+      >
+        <div v-if="autoInstalling || autoInstallMessage" class="auto-install-progress">
+          <el-progress :percentage="autoInstallPercent" />
+          <p class="field-hint">{{ autoInstallMessage }}</p>
+        </div>
+        <ul v-if="autoInstallSteps.length" class="step-list">
+          <li v-for="(item, index) in autoInstallSteps" :key="index">
+            <el-tag size="small" :type="item.status === 'failed' ? 'danger' : 'success'">
+              {{ item.status === 'failed' ? '失败' : '完成' }}
+            </el-tag>
+            <span>{{ safeText(item.message) }}</span>
+          </li>
+        </ul>
+      </div>
       <DockerOfflineDownloadDialog
         v-model:visible="downloadVisible"
         :media-dir="mediaDir"
@@ -142,6 +160,10 @@ defineProps({
   isRemote: { type: Boolean, default: false },
   mediaDir: { type: String, default: '' },
   installingDocker: { type: Boolean, default: false },
+  autoInstalling: { type: Boolean, default: false },
+  autoInstallMessage: { type: String, default: '' },
+  autoInstallPercent: { type: Number, default: 0 },
+  autoInstallSteps: { type: Array, default: () => [] },
   environmentReady: { type: Boolean, default: false },
   host: { type: Object, default: null },
   user: { type: String, default: '' },
@@ -151,6 +173,7 @@ defineProps({
 const emit = defineEmits([
   'recheck',
   'install-docker',
+  'auto-install',
   'update:media-dir',
   'previous',
   'next'
@@ -278,6 +301,51 @@ h3 {
 }
 .optional-panel {
   margin-top: 20px;
+}
+.auto-install {
+  margin-top: 20px;
+  padding: 18px 20px;
+  background: var(--panel-subtle);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+}
+.auto-install-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.auto-install-head strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-main);
+}
+.auto-install-progress {
+  margin-top: 14px;
+}
+.auto-install-result {
+  margin-top: 16px;
+}
+.step-list {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.step-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.action-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 .collapse-title {
   display: flex;

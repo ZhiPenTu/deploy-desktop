@@ -84,7 +84,9 @@ pub async fn download_docker_bundle(
     on_event: Channel<DockerBundleProgress>,
 ) -> Result<DockerBundleResult, String> {
     crate::commands::blocking::run(move || {
-        download_docker_bundle_blocking(arch, save_path, on_event)
+        download_docker_bundle_blocking(arch, save_path, &|progress| {
+            let _ = on_event.send(progress.clone());
+        })
     })
     .await
 }
@@ -103,6 +105,9 @@ pub async fn upload_docker_bundle(
     })
     .await
 }
+
+/// 下载进度回调。命令入口用 Channel，其他调用方（自动安装）直接传闭包。
+pub(crate) type BundleProgressSink<'a> = &'a (dyn Fn(&DockerBundleProgress) + Send + Sync);
 
 fn arch_entries() -> Vec<DockerBundleArch> {
     [
@@ -177,7 +182,7 @@ fn fetch_part(
     urls: &[String],
     target: &Path,
     part: &str,
-    on_event: &Channel<DockerBundleProgress>,
+    on_event: BundleProgressSink<'_>,
 ) -> Result<(u64, String), String> {
     let mut last_error = String::new();
     for url in urls {
@@ -201,7 +206,7 @@ fn download_one(
     url: &str,
     target: &Path,
     part: &str,
-    on_event: &Channel<DockerBundleProgress>,
+    on_event: BundleProgressSink<'_>,
 ) -> Result<(u64, String), String> {
     let client = client(Duration::from_secs(3600))?;
     let mut response = client
@@ -224,7 +229,7 @@ fn download_one(
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 256 * 1024];
     let mut downloaded = 0u64;
-    let _ = on_event.send(DockerBundleProgress {
+    on_event(&DockerBundleProgress {
         stage: "download".to_string(),
         part: part.to_string(),
         downloaded: 0,
@@ -245,7 +250,7 @@ fn download_one(
         if downloaded > MAX_PART_BYTES {
             return Err("下载文件超过大小上限，已停止".to_string());
         }
-        let _ = on_event.send(DockerBundleProgress {
+        on_event(&DockerBundleProgress {
             stage: "download".to_string(),
             part: part.to_string(),
             downloaded,
@@ -329,10 +334,10 @@ fn resolve_target(save_path: &str) -> Result<PathBuf, String> {
     Ok(selected)
 }
 
-fn download_docker_bundle_blocking(
+pub(crate) fn download_docker_bundle_blocking(
     arch: String,
     save_path: String,
-    on_event: Channel<DockerBundleProgress>,
+    on_event: BundleProgressSink<'_>,
 ) -> Result<DockerBundleResult, String> {
     if !is_supported_arch(&arch) {
         return Err("所选架构无效，请重新选择".to_string());
@@ -353,10 +358,10 @@ fn download_docker_bundle_blocking(
 
         log::info!(target: "docker-bundle", "开始准备 Docker 离线包：架构={arch}");
         let (engine_size, engine_sha) =
-            fetch_part(&engine_urls(&arch), &engine_path, "engine", &on_event)?;
+            fetch_part(&engine_urls(&arch), &engine_path, "engine", on_event)?;
         validate_engine_tarball(&engine_path)?;
         let (compose_size, compose_sha) =
-            fetch_part(&compose_urls(&arch), &compose_path, "compose", &on_event)?;
+            fetch_part(&compose_urls(&arch), &compose_path, "compose", on_event)?;
         validate_elf(&compose_path, &arch)?;
 
         #[cfg(unix)]
@@ -406,7 +411,7 @@ fn download_docker_bundle_blocking(
             hasher.update(&buffer[..read]);
         }
 
-        let _ = on_event.send(DockerBundleProgress {
+        on_event(&DockerBundleProgress {
             stage: "done".to_string(),
             part: String::new(),
             downloaded: size,
@@ -503,6 +508,27 @@ fn upload_docker_bundle_blocking(
     local_path: String,
     remote_dir: String,
 ) -> Result<String, String> {
+    upload_docker_bundle_with_progress(
+        host,
+        port,
+        user,
+        key_path,
+        local_path,
+        remote_dir,
+        None,
+    )
+}
+
+/// 上传并解压离线包；`progress` 用于把已上传字节数回传给调用方。
+pub(crate) fn upload_docker_bundle_with_progress(
+    host: String,
+    port: u16,
+    user: String,
+    key_path: Option<String>,
+    local_path: String,
+    remote_dir: String,
+    progress: Option<InputProgress>,
+) -> Result<String, String> {
     let key = crate::commands::remote_ssh::resolve_existing_key(key_path, &host)?;
     let local = PathBuf::from(local_path.trim());
     if !local.is_file() {
@@ -521,7 +547,6 @@ fn upload_docker_bundle_blocking(
         .ok_or_else(|| "离线包文件名无效".to_string())?;
     let remote = format!("{dir}/{name}");
 
-    let progress: InputProgress = Box::new(|_| {});
     crate::commands::remote_update::upload_file_with_progress(
         &host,
         port,
@@ -529,7 +554,7 @@ fn upload_docker_bundle_blocking(
         key.as_deref(),
         &local,
         &remote,
-        Some(progress),
+        progress,
     )?;
 
     // 远程目标为 Linux，tar 属于基础组件；解包结果统一落到 docker-engine 目录，
@@ -553,6 +578,30 @@ fn upload_docker_bundle_blocking(
 
 pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// 复用已生成的离线包前先确认内容完整，避免把半截文件再次下发到目标机。
+pub(crate) fn bundle_archive_is_complete(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    let Ok(entries) = archive.entries() else {
+        return false;
+    };
+    let mut has_engine = false;
+    let mut has_compose = false;
+    for entry in entries.flatten() {
+        let Ok(entry_path) = entry.path() else {
+            continue;
+        };
+        let name = entry_path.to_string_lossy().to_string();
+        let base = name.rsplit('/').next().unwrap_or("");
+        has_engine |= base.starts_with("docker-") && base.ends_with(".tgz");
+        has_compose |= base == "docker-compose";
+    }
+    has_engine && has_compose
 }
 
 /// 远程与本机共用同一份安装脚本；`ENGINE_DIR` 由调用方注入。
@@ -595,13 +644,13 @@ mod tests {
             crate::core::backup::unique_suffix()
         ));
         fs::create_dir_all(&root).unwrap();
-        let channel = Channel::new(|_| Ok(()));
+        let sink = |_: &DockerBundleProgress| {};
         for arch in ["x86_64", "aarch64"] {
             let target = root.join(format!("docker-bundle-{arch}.tgz"));
             let result = download_docker_bundle_blocking(
                 arch.to_string(),
                 target.to_string_lossy().to_string(),
-                channel.clone(),
+                &sink,
             )
             .unwrap();
             assert!(result.size_bytes > 50 * 1024 * 1024);

@@ -42,12 +42,17 @@
       :is-remote="isRemote"
       :media-dir="config.mediaDir"
       :installing-docker="installingDocker"
+      :auto-installing="autoInstalling"
+      :auto-install-message="autoInstallMessage"
+      :auto-install-percent="autoInstallPercent"
+      :auto-install-steps="autoInstallSteps"
       :environment-ready="environmentReady"
       :host="selectedHost"
       :user="config.remoteUser"
       :key-path="config.remoteKey"
       @recheck="checkEnvironment"
       @install-docker="installDocker"
+      @auto-install="autoInstallDocker"
       @update:media-dir="config.mediaDir = $event"
       @previous="previousStep"
       @next="nextStep"
@@ -221,6 +226,11 @@ const {
   envError,
   checkingEnv,
   installingDocker,
+  autoInstalling,
+  autoInstallMessage,
+  autoInstallPercent,
+  autoInstallSteps,
+  autoInstallError,
   artifactPicker,
   candidate,
   preparedBundle,
@@ -265,6 +275,7 @@ const {
   setupAccess,
   checkEnvironment,
   installDocker,
+  autoInstallDocker,
   nextStep,
   previousStep,
   loadReview,

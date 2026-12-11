@@ -8,6 +8,20 @@ export async function installRemoteDockerEngine(host, port, user, keyPath, bundl
   return await invokeDesktop("install_remote_docker_engine", { host, port, user, keyPath, bundleDir });
 }
 
+export async function installDockerEngineAuto(target = {}, onProgress) {
+  return await invokeWithProgress(
+    "install_docker_engine_auto",
+    {
+      host: target.host || null,
+      port: target.port ?? 22,
+      user: target.user || null,
+      keyPath: target.keyPath || null,
+      mediaDir: target.mediaDir || null
+    },
+    onProgress
+  );
+}
+
 export async function listDockerBundleArchitectures() {
   return await invokeRead("list_docker_bundle_architectures");
 }
