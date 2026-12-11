@@ -330,8 +330,22 @@ restore_files() {
   done < "$SNAPSHOT/files.list"
 }
 
+# volume-specs.tsv 的 image 列在非冷备卷上为空，read 用 IFS 空白分隔会折叠
+# 连续制表符并导致后面各列左移，因此按行切分后逐列取值。
+parse_volume_spec() {
+  local fields=()
+  IFS=$'\x1f' read -r -a fields <<< "${1//$'\t'/$'\x1f'}"
+  logical=${fields[0]:-}
+  actual=${fields[1]:-}
+  image=${fields[2]:-}
+  existed=${fields[3]:-}
+  backup=${fields[4]:-}
+}
+
 check_volume_tools() {
-  while IFS=$'\t' read -r logical actual image existed backup; do
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    parse_volume_spec "$line"
     [ -n "$logical" ] || continue
     [ "$backup" != no ] || continue
     [ -n "$image" ] || { echo "数据卷 $logical 缺少备份镜像" >&2; return 6; }
@@ -346,7 +360,9 @@ snapshot_volumes() {
   mkdir -p "$SNAPSHOT/volumes"
   : > "$SNAPSHOT/volume-backups.tsv"
   [ -f "$INCOMING/volume-specs.tsv" ] || return 0
-  while IFS=$'\t' read -r logical actual image existed backup; do
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    parse_volume_spec "$line"
     [ -n "$logical" ] || continue
     [ "$backup" != no ] || continue
     if [ "$existed" != yes ]; then
@@ -387,7 +403,9 @@ remove_created_volumes() {
   [ -f "$INCOMING/volume-specs.tsv" ] || return 0
   project=''
   [ ! -f "$TXN/project-name" ] || project=$(cat "$TXN/project-name")
-  while IFS=$'\t' read -r logical actual image existed backup; do
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    parse_volume_spec "$line"
     [ -n "$actual" ] || continue
     if [ "$existed" != yes ]; then
       if timeout 60 docker volume inspect "$actual" >/dev/null 2>&1; then

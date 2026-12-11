@@ -59,15 +59,25 @@ if [ "\${1:-}" = volume ] && [ "\${2:-}" = rm ]; then
 fi
 if [ "\${1:-}" = run ]; then
   script=
+  image=
   index=1
   while [ "$index" -lt "$#" ]; do
     if [ "\${!index}" = -c ]; then
       next=$((index + 1))
       script=\${!next}
+      previous=$((index - 1))
+      image=\${!previous}
       break
     fi
     index=$((index + 1))
   done
+  case "$image" in
+    *:*) ;;
+    *)
+      printf 'Unable to find image %s locally\n' "$image" >&2
+      exit 125
+      ;;
+  esac
   case "$script" in
     *'command -v tar'*) exit 0 ;;
     *'tar -czf -'*) tar -cf - -C "$MOCK_VOLUME_DIR" . | gzip -c ;;
@@ -291,6 +301,19 @@ test('远端 worker 成功提交完整版本并删除快照', async (t) => {
   assert.match(status, /phase=committed/);
   assert.match(status, /state=committed/);
   await assert.rejects(fs.stat(path.join(context.txn, 'snapshot')));
+});
+
+test('远端 worker 解析空镜像列时不串列，非冷备卷仍跳过备份检查', async (t) => {
+  const context = await fixture(t);
+  await fs.writeFile(
+    path.join(context.txn, 'incoming', 'volume-specs.tsv'),
+    'data\tmock-volume\t\tyes\tno\n'
+  );
+  const result = await runWorker(context);
+  assertWorkerSucceeded(result);
+  assert.equal(await fs.readFile(path.join(context.volume, 'value.txt'), 'utf8'), 'old-volume');
+  const dockerLog = await fs.readFile(path.join(context.root, 'docker.log'), 'utf8');
+  assert.ok(!dockerLog.includes('tar -czf'));
 });
 
 test('远端 worker 不检查也不需要非数据库卷的备份镜像', async (t) => {
