@@ -22,6 +22,19 @@ export async function installDockerEngineAuto(target = {}, onProgress) {
   );
 }
 
+export async function predownloadDockerBundle(target = {}, onProgress) {
+  return await invokeWithProgress(
+    "predownload_docker_bundle",
+    {
+      host: target.host || null,
+      port: target.port ?? 22,
+      user: target.user || null,
+      keyPath: target.keyPath || null
+    },
+    onProgress
+  );
+}
+
 export async function listDockerBundleArchitectures() {
   return await invokeRead("list_docker_bundle_architectures");
 }

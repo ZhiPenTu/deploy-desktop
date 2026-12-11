@@ -108,22 +108,27 @@
       <div v-if="!env.docker_running || !env.compose_installed" class="install-prompt">
         <el-alert
           title="Docker 或 Compose 未就绪"
-          description="一键安装会自动识别主机架构，准备对应的 Docker 与 Compose 离线包并完成安装。"
+          description="先点「提前下载」把对应架构的离线包保存到本机默认位置；之后即使本机没有网络，一键安装也能直接使用它。"
           type="warning"
           show-icon
           :closable="false"
         />
         <div class="install-action">
-          <el-button type="primary" :loading="autoInstalling" :disabled="installing" @click="handleAutoInstall">
+          <el-button :loading="predownloading" :disabled="autoInstalling" @click="handlePredownload">
+            提前下载
+          </el-button>
+          <el-button
+            type="primary"
+            :loading="autoInstalling"
+            :disabled="predownloading"
+            @click="handleAutoInstall"
+          >
             一键安装 Docker 与 Compose
           </el-button>
-          <el-button :disabled="installing || autoInstalling" @click="bundleVisible = true">
-            使用已上传的离线包
-          </el-button>
         </div>
-        <div v-if="autoInstalling || autoInstallMessage" class="install-progress">
-          <el-progress :percentage="autoInstallPercent" />
-          <p class="hint">{{ autoInstallMessage }}</p>
+        <div v-if="predownloading || predownloadMessage" class="install-progress">
+          <el-progress v-if="predownloading" :percentage="predownloadPercent" />
+          <p class="hint">{{ predownloadMessage }}</p>
         </div>
         <ul v-if="autoInstallSteps.length" class="install-steps">
           <li v-for="(item, index) in autoInstallSteps" :key="index">
@@ -182,17 +187,6 @@
         </div>
       </div>
     </div>
-    <DockerBundleDialog
-      v-model:visible="bundleVisible"
-      :is-remote="isRemote"
-      :host="host"
-      :user="credential?.username || connection.remoteUser || 'root'"
-      :key-path="credential?.privateKeyPath || connection.remoteKey || ''"
-      :media-dir="connection.mediaDir"
-      :preferred-arch="env?.arch || ''"
-      @uploaded="onBundleUploaded"
-      @installed="onBundleInstalled"
-    />
   </div>
 </template>
 
@@ -211,15 +205,13 @@ import {
 import { ElMessage } from 'element-plus';
 import {
   checkLocalEnv,
-  installDockerEngineAuto,
-  installOfflineDockerEngine,
   checkRemoteEnv,
-  installRemoteDockerEngine
+  installDockerEngineAuto,
+  predownloadDockerBundle
 } from '../../../api/tauri.js';
 import { credentialById } from '../../connections/state.js';
 import { projectState } from '../../../config/project.js';
 import { createRequestScope } from '../../../shared/async/requestScope.js';
-import DockerBundleDialog from '../../deployment/components/DockerBundleDialog.vue';
 
 const props = defineProps({
   host: {
@@ -236,12 +228,13 @@ defineEmits(['go-hosts']);
 
 const isRemote = computed(() => props.host?.kind !== 'local');
 const loading = ref(false);
-const installing = ref(false);
 const autoInstalling = ref(false);
+const predownloading = ref(false);
+const predownloadMessage = ref('');
+const predownloadPercent = ref(0);
 const autoInstallMessage = ref('');
 const autoInstallPercent = ref(0);
 const autoInstallSteps = ref([]);
-const bundleVisible = ref(false);
 const env = ref(null);
 const readError = ref('');
 const envRequests = createRequestScope();
@@ -301,10 +294,9 @@ const handleAutoInstall = async () => {
             host: props.host.address,
             port: props.host.port || 22,
             user: credential.value?.username || props.connection.remoteUser || 'root',
-            keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null,
-            mediaDir: props.connection.mediaDir || null
+            keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null
           }
-        : { mediaDir: props.connection.mediaDir || null },
+        : {},
       (event) => {
         autoInstallMessage.value = event?.message || '';
         const total = Number(event?.total) || 0;
@@ -331,41 +323,39 @@ const handleAutoInstall = async () => {
   }
 };
 
-const handleInstallDocker = async (sourceDir) => {
-  installing.value = true;
+const handlePredownload = async () => {
+  if (predownloading.value || autoInstalling.value) return;
+  predownloading.value = true;
+  predownloadMessage.value = '正在检测目标主机架构';
+  predownloadPercent.value = 0;
   try {
-    const mediaDir =
-      (typeof sourceDir === 'string' && sourceDir) ||
-      props.connection.mediaDir ||
-      props.connection.bundleDir;
-    if (isRemote.value) {
-      await installRemoteDockerEngine(
-        props.host.address,
-        props.host.port || 22,
-        credential.value?.username || props.connection.remoteUser || 'root',
-        credential.value?.privateKeyPath || props.connection.remoteKey || null,
-        mediaDir
-      );
-    } else {
-      await installOfflineDockerEngine(mediaDir);
-    }
-    await fetchEnv();
+    const response = await predownloadDockerBundle(
+      isRemote.value
+        ? {
+            host: props.host.address,
+            port: props.host.port || 22,
+            user: credential.value?.username || props.connection.remoteUser || 'root',
+            keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null
+          }
+        : {},
+      (event) => {
+        predownloadMessage.value = event?.message || '';
+        const total = Number(event?.total) || 0;
+        const downloaded = Number(event?.downloaded) || 0;
+        if (total > 0) {
+          predownloadPercent.value = Math.min(99, Math.round((downloaded / total) * 100));
+        }
+      }
+    );
+    predownloadPercent.value = 100;
+    predownloadMessage.value = `离线包已准备完成（${response?.arch || ''}），无网络时可直接一键安装`;
+    ElMessage.success('离线包已准备完成');
   } catch (e) {
-    ElMessage.error(`Docker 安装失败: ${errorText(e)}`);
+    predownloadMessage.value = '';
+    ElMessage.error(`提前下载失败: ${errorText(e)}`);
   } finally {
-    installing.value = false;
+    predownloading.value = false;
   }
-};
-
-const onBundleUploaded = (directory) => {
-  const mediaDir = String(directory || '').replace(/\/docker-engine$/, '');
-  if (mediaDir && props.connection) props.connection.mediaDir = mediaDir;
-};
-
-const onBundleInstalled = (target) => {
-  const mediaDir = String(target || '').replace(/\/docker-engine$/, '');
-  if (mediaDir && props.connection) props.connection.mediaDir = mediaDir;
-  handleInstallDocker(mediaDir);
 };
 
 watch(

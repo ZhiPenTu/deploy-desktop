@@ -43,50 +43,39 @@
       <div v-if="!environmentReady" class="auto-install">
         <div class="auto-install-head">
           <div>
-            <strong>一键安装 Docker 与 Compose</strong>
+            <strong>安装 Docker 与 Compose</strong>
             <p class="field-hint">
-              自动识别{{ isRemote ? '目标主机' : '本机' }}架构，准备对应的离线包并完成安装，无需手动准备安装包。
+              本机联网时先点「提前下载」；之后即使本机没有网络，点「一键安装」也会直接使用已保存的离线包完成安装。
             </p>
           </div>
-          <el-button
-            type="primary"
-            :loading="autoInstalling"
-            :disabled="busy"
-            @click="emit('auto-install')"
-          >
-            一键安装
-          </el-button>
+          <div class="action-row">
+            <el-button :loading="predownloading" :disabled="busy" @click="emit('predownload')">
+              提前下载
+            </el-button>
+            <el-button
+              type="primary"
+              :loading="autoInstalling"
+              :disabled="busy"
+              @click="emit('auto-install')"
+            >
+              一键安装
+            </el-button>
+          </div>
         </div>
-        <el-collapse class="optional-panel">
-          <el-collapse-item name="docker" title="使用已上传的离线包">
-            <p class="field-hint">
-              填写{{ isRemote ? '目标主机' : '本机' }}上已存放离线包的目录，目录中的 docker-engine
-              需包含 Docker 与 Compose。
-            </p>
-            <div class="input-row">
-              <el-input
-                :model-value="mediaDir"
-                placeholder="离线包所在目录"
-                :disabled="busy"
-                @update:model-value="(value) => emit('update:media-dir', value)"
-              />
-              <el-button
-                :loading="installingDocker"
-                :disabled="!mediaDir || busy"
-                @click="emit('install-docker')"
-              >
-                安装并重新检测
-              </el-button>
-            </div>
-            <div class="action-row">
-              <el-button :disabled="busy" @click="bundleVisible = true">生成一体安装包</el-button>
-              <el-button :disabled="busy" @click="downloadVisible = true">
-                <el-icon><Download /></el-icon>
-                <span>下载离线包</span>
-              </el-button>
-            </div>
-          </el-collapse-item>
-        </el-collapse>
+        <div
+          v-if="predownloading || predownloadMessage || predownloadError"
+          class="auto-install-progress"
+        >
+          <el-progress v-if="predownloading" :percentage="predownloadPercent" />
+          <p v-if="predownloadMessage" class="field-hint">{{ predownloadMessage }}</p>
+          <el-alert
+            v-if="predownloadError"
+            :title="predownloadError"
+            type="error"
+            :closable="false"
+            show-icon
+          />
+        </div>
       </div>
       <div
         v-if="autoInstalling || autoInstallMessage || autoInstallSteps.length"
@@ -105,22 +94,6 @@
           </li>
         </ul>
       </div>
-      <DockerOfflineDownloadDialog
-        v-model:visible="downloadVisible"
-        :media-dir="mediaDir"
-        :is-remote="isRemote"
-      />
-      <DockerBundleDialog
-        v-model:visible="bundleVisible"
-        :is-remote="isRemote"
-        :host="host"
-        :user="user"
-        :key-path="keyPath"
-        :media-dir="mediaDir"
-        :preferred-arch="envData?.arch || ''"
-        @uploaded="onBundleUploaded"
-        @installed="onBundleInstalled"
-      />
       <el-table :data="envData.ports || []" size="small" empty-text="暂无需检查的端口">
         <el-table-column prop="port" label="端口" width="90" />
         <el-table-column prop="protocol" label="协议" width="80" />
@@ -145,11 +118,8 @@
 </template>
 
 <script setup>
-import { ref } from 'vue';
-import { ArrowRight, Download } from '@element-plus/icons-vue';
+import { ArrowRight } from '@element-plus/icons-vue';
 import { safeText } from '../domain/errors.js';
-import DockerOfflineDownloadDialog from './DockerOfflineDownloadDialog.vue';
-import DockerBundleDialog from './DockerBundleDialog.vue';
 
 defineProps({
   targetLabel: { type: String, default: '' },
@@ -157,41 +127,18 @@ defineProps({
   busy: { type: Boolean, default: false },
   envError: { type: String, default: '' },
   envData: { type: Object, default: null },
-  isRemote: { type: Boolean, default: false },
-  mediaDir: { type: String, default: '' },
-  installingDocker: { type: Boolean, default: false },
   autoInstalling: { type: Boolean, default: false },
   autoInstallMessage: { type: String, default: '' },
   autoInstallPercent: { type: Number, default: 0 },
   autoInstallSteps: { type: Array, default: () => [] },
-  environmentReady: { type: Boolean, default: false },
-  host: { type: Object, default: null },
-  user: { type: String, default: '' },
-  keyPath: { type: String, default: '' }
+  predownloading: { type: Boolean, default: false },
+  predownloadMessage: { type: String, default: '' },
+  predownloadPercent: { type: Number, default: 0 },
+  predownloadError: { type: String, default: '' },
+  environmentReady: { type: Boolean, default: false }
 });
 
-const emit = defineEmits([
-  'recheck',
-  'install-docker',
-  'auto-install',
-  'update:media-dir',
-  'previous',
-  'next'
-]);
-
-const downloadVisible = ref(false);
-const bundleVisible = ref(false);
-
-function onBundleUploaded(directory) {
-  emit('update:media-dir', String(directory || '').replace(/\/docker-engine$/, ''));
-}
-
-function onBundleInstalled(target) {
-  // 安装入口接收的是离线介质目录，安装器自己拼接 docker-engine。
-  const directory = String(target || '').replace(/\/docker-engine$/, '');
-  emit('update:media-dir', directory);
-  emit('install-docker', directory);
-}
+const emit = defineEmits(['recheck', 'auto-install', 'predownload', 'previous', 'next']);
 </script>
 
 <style scoped>
@@ -229,16 +176,6 @@ h3 {
   margin: 16px 0;
   color: var(--text-secondary);
   font-size: 12.5px;
-}
-.input-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-}
-.input-row .el-input {
-  flex: 1;
-  min-width: 150px;
 }
 .step-footer {
   display: flex;
@@ -299,9 +236,6 @@ h3 {
   font-size: 12px;
   line-height: 1.8;
 }
-.optional-panel {
-  margin-top: 20px;
-}
 .auto-install {
   margin-top: 20px;
   padding: 18px 20px;
@@ -314,6 +248,14 @@ h3 {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
+}
+.auto-install-head > div:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.auto-install-head .action-row {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
 }
 .auto-install-head strong {
   display: block;
@@ -346,17 +288,6 @@ h3 {
   display: flex;
   gap: 10px;
   flex-wrap: wrap;
-}
-.collapse-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  padding-right: 8px;
-}
-.optional-panel .input-row {
-  margin: 12px 0;
 }
 @media (max-width: 1100px) {
   .env-metrics {

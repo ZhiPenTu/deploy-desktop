@@ -40,6 +40,7 @@ export {
   installOfflineDockerEngine,
   installRemoteDockerEngine,
   installDockerEngineAuto,
+  predownloadDockerBundle,
   listDockerBundleArchitectures,
   downloadDockerBundle,
   uploadDockerBundle,

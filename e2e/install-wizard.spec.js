@@ -48,42 +48,6 @@ const offlineEnv = {
   issues: ['Docker 服务未处于运行状态']
 };
 
-const dockerOfflineCatalog = {
-  packages: [
-    {
-      platform: 'linux',
-      arch: 'x86_64',
-      version: '29.9.3',
-      build: '',
-      fileName: 'docker-29.9.3.tgz'
-    },
-    {
-      platform: 'windows',
-      arch: 'amd64',
-      version: '4.98.0',
-      build: '245422',
-      fileName: 'Docker-Desktop-4.98.0-245422-amd64.exe'
-    },
-    {
-      platform: 'windows',
-      arch: 'amd64',
-      version: '4.97.0',
-      build: '244584',
-      fileName: 'Docker-Desktop-4.97.0-244584-amd64.exe'
-    },
-    {
-      platform: 'macos',
-      arch: 'arm64',
-      version: '4.98.0',
-      build: '245422',
-      fileName: 'Docker-4.98.0-245422-arm64.dmg'
-    }
-  ],
-  defaultPlatform: 'windows:amd64',
-  downloadDir: '/tmp/downloads',
-  warnings: []
-};
-
 async function openWizard(page) {
   await page.goto('/');
   await page.locator('.nav-menu .nav-item', { hasText: '部署向导' }).click();
@@ -165,119 +129,6 @@ test('部署目标与环境检测步骤展示项目、主机与环境指标', as
   expect(problems).toEqual([]);
 });
 
-test('离线 Docker 引擎可下载对应平台的安装包', async ({ page }) => {
-  const problems = [];
-  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
-
-  await useDesktopBackend(page, {
-    hosts: [localHost],
-    projects: [localProject],
-    activeProjectId: localProject.id,
-    localEnv: offlineEnv,
-    dialogPath: '/tmp/downloads/Docker-Desktop-4.97.0-244584-amd64.exe',
-    dockerOfflineCatalog
-  });
-  await openWizard(page);
-  await page.getByRole('button', { name: '下一步：检测环境' }).click();
-
-  const environment = page.locator('.step-card').first();
-  await expect(environment.getByRole('button', { name: '一键安装', exact: true })).toBeVisible();
-  await environment.getByText('使用已上传的离线包').click();
-  await environment.getByRole('button', { name: '下载离线包', exact: true }).click();
-
-  const dialog = page.getByRole('dialog', { name: '下载 Docker 离线包' });
-  await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText('Windows（x64）');
-  await expect(dialog).toContainText('4.98.0（构建 245422）');
-  await expect(dialog).toContainText('Docker-Desktop-4.98.0-245422-amd64.exe');
-
-  await dialog.locator('.el-select').first().click();
-  await page.getByRole('option', { name: 'Linux（x86_64）' }).click();
-  await expect(dialog).toContainText('docker-29.9.3.tgz');
-  await expect(dialog).toContainText('docker-engine 子目录');
-
-  await dialog.locator('.el-select').first().click();
-  await page.getByRole('option', { name: 'Windows（x64）' }).click();
-  await dialog.locator('.el-select').nth(1).click();
-  await page.getByRole('option', { name: '4.97.0（构建 244584）' }).click();
-  await expect(dialog).toContainText('Docker-Desktop-4.97.0-244584-amd64.exe');
-
-  await dialog.getByRole('button', { name: '下载', exact: true }).click();
-  await expect(dialog.getByText('离线包已下载')).toBeVisible();
-  await expect(dialog).toContainText('/tmp/downloads/Docker-Desktop-4.97.0-244584-amd64.exe');
-
-  const call = await page.evaluate(() =>
-    window.__deployTestCalls.find((item) => item.command === 'download_docker_offline_package')
-  );
-  expect(call.args).toMatchObject({
-    platform: 'windows',
-    arch: 'amd64',
-    version: '4.97.0',
-    build: '244584'
-  });
-  expect(problems).toEqual([]);
-});
-
-test('一体安装包可选择 AMD64 与 ARM64 并生成离线包', async ({ page }) => {
-  const problems = [];
-  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
-
-  await useDesktopBackend(page, {
-    hosts: [localHost],
-    projects: [localProject],
-    activeProjectId: localProject.id,
-    localEnv: offlineEnv,
-    dialogPath: '/tmp/downloads/docker-bundle-aarch64.tgz'
-  });
-  await openWizard(page);
-  await page.getByRole('button', { name: '下一步：检测环境' }).click();
-
-  const environment = page.locator('.step-card').first();
-  await environment.getByText('使用已上传的离线包').click();
-  await environment.getByRole('button', { name: '生成一体安装包', exact: true }).click();
-
-  const dialog = page.getByRole('dialog', { name: '准备 Docker 一体安装包' });
-  await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText('Docker 24.0.9 / Compose 2.24.7');
-  await expect(dialog.getByRole('radio', { name: 'AMD64（x86_64）' })).toBeChecked();
-  await dialog.getByText('ARM64（aarch64）', { exact: true }).click();
-  await expect(dialog.getByRole('radio', { name: 'ARM64（aarch64）' })).toBeChecked();
-  await dialog.getByRole('button', { name: '选择位置' }).click();
-  await dialog.getByRole('button', { name: '生成离线包' }).click();
-
-  await expect(dialog.getByText('离线包已生成', { exact: true })).toBeVisible();
-  await expect(dialog).toContainText('/tmp/downloads/docker-bundle-aarch64.tgz');
-  await expect(dialog).toContainText('bundle-digest');
-
-  const call = await page.evaluate(() =>
-    window.__deployTestCalls.find((item) => item.command === 'download_docker_bundle')
-  );
-  expect(call.args).toMatchObject({
-    arch: 'aarch64',
-    savePath: '/tmp/downloads/docker-bundle-aarch64.tgz'
-  });
-  expect(problems).toEqual([]);
-});
-
-test('一体安装包按目标主机架构预选 ARM64', async ({ page }) => {
-  await useDesktopBackend(page, {
-    hosts: [localHost],
-    projects: [localProject],
-    activeProjectId: localProject.id,
-    localEnv: { ...offlineEnv, arch: 'aarch64', os_release: 'Kylin V10' }
-  });
-  await openWizard(page);
-  await page.getByRole('button', { name: '下一步：检测环境' }).click();
-
-  const environment = page.locator('.step-card').first();
-  await environment.getByText('使用已上传的离线包').click();
-  await environment.getByRole('button', { name: '生成一体安装包', exact: true }).click();
-
-  const dialog = page.getByRole('dialog', { name: '准备 Docker 一体安装包' });
-  await expect(dialog).toBeVisible();
-  await expect(dialog.getByRole('radio', { name: 'ARM64（aarch64）' })).toBeChecked();
-});
-
 test('一键安装自动完成 Docker 与 Compose 安装并重新检测', async ({ page }) => {
   const problems = [];
   page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
@@ -301,6 +152,30 @@ test('一键安装自动完成 Docker 与 Compose 安装并重新检测', async 
 
   const call = await page.evaluate(() =>
     window.__deployTestCalls.find((item) => item.command === 'install_docker_engine_auto')
+  );
+  expect(call.args).toMatchObject({ host: null, port: 22 });
+  expect(problems).toEqual([]);
+});
+
+test('提前下载按目标架构保存离线包到默认位置', async ({ page }) => {
+  const problems = [];
+  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
+
+  await useDesktopBackend(page, {
+    hosts: [localHost],
+    projects: [localProject],
+    activeProjectId: localProject.id,
+    localEnv: offlineEnv
+  });
+  await openWizard(page);
+  await page.getByRole('button', { name: '下一步：检测环境' }).click();
+
+  const environment = page.locator('.step-card').first();
+  await environment.getByRole('button', { name: '提前下载' }).click();
+
+  await expect(environment.locator('.auto-install-progress')).toContainText('离线包已准备完成');
+  const call = await page.evaluate(() =>
+    window.__deployTestCalls.find((item) => item.command === 'predownload_docker_bundle')
   );
   expect(call.args).toMatchObject({ host: null, port: 22 });
   expect(problems).toEqual([]);

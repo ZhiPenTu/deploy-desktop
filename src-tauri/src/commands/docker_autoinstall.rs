@@ -41,6 +41,68 @@ pub struct DockerAutoInstallResult {
     pub error_message: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerPredownloadResult {
+    pub arch: String,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+/// 提前下载：按目标架构把离线包下载到本机缓存，供之后无网络时的一键安装直接使用。
+#[tauri::command]
+pub async fn predownload_docker_bundle(
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    key_path: Option<String>,
+    on_event: Channel<DockerAutoInstallProgress>,
+) -> Result<DockerPredownloadResult, String> {
+    crate::commands::blocking::run(move || {
+        let sink: ProgressSink = Arc::new(move |progress: &DockerAutoInstallProgress| {
+            let _ = on_event.send(progress.clone());
+        });
+        predownload_docker_bundle_blocking(host, port, user, key_path, sink)
+    })
+    .await
+}
+
+pub(crate) fn predownload_docker_bundle_blocking(
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    key_path: Option<String>,
+    on_event: ProgressSink,
+) -> Result<DockerPredownloadResult, String> {
+    on_event(&DockerAutoInstallProgress {
+        stage: "detect".to_string(),
+        message: "正在检测目标主机架构".to_string(),
+        downloaded: 0,
+        total: 0,
+    });
+    let target = detect_target(
+        host.as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+        port,
+        user,
+        key_path,
+    )?;
+    let archive = prepare_bundle(&target.arch, &on_event)?;
+    let size = archive_size(&archive);
+    on_event(&DockerAutoInstallProgress {
+        stage: "done".to_string(),
+        message: "离线包已准备完成".to_string(),
+        downloaded: size,
+        total: size,
+    });
+    Ok(DockerPredownloadResult {
+        arch: target.arch,
+        path: archive.to_string_lossy().to_string(),
+        size_bytes: size,
+    })
+}
+
 #[tauri::command]
 pub async fn install_docker_engine_auto(
     host: Option<String>,
@@ -54,14 +116,7 @@ pub async fn install_docker_engine_auto(
         let sink: ProgressSink = Arc::new(move |progress: &DockerAutoInstallProgress| {
             let _ = on_event.send(progress.clone());
         });
-        install_docker_engine_auto_blocking(
-            host,
-            port,
-            user,
-            key_path,
-            media_dir,
-            sink,
-        )
+        install_docker_engine_auto_blocking(host, port, user, key_path, media_dir, sink)
     })
     .await
 }
@@ -74,7 +129,10 @@ pub(crate) fn install_docker_engine_auto_blocking(
     media_dir: Option<String>,
     on_event: ProgressSink,
 ) -> Result<DockerAutoInstallResult, String> {
-    let remote = host.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let remote = host
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
 
     on_event(&DockerAutoInstallProgress {
         stage: "detect".to_string(),
@@ -83,25 +141,9 @@ pub(crate) fn install_docker_engine_auto_blocking(
         total: 0,
     });
     // 远程探测一次拿到架构与可写目录，避免非 root 用户上传到无权限的位置。
-    let mut remote_media_dir = String::new();
-    let arch = match remote {
-        Some(address) => {
-            let probe = probe_remote(
-                address,
-                port.unwrap_or(22),
-                user.as_deref().unwrap_or("root"),
-                key_path.clone(),
-            )?;
-            remote_media_dir = probe.media_dir;
-            probe.arch
-        }
-        None => normalize_arch(std::env::consts::ARCH).ok_or_else(|| {
-            format!(
-                "当前系统架构 {} 不在支持范围，仅提供 x86_64 与 aarch64 安装包",
-                std::env::consts::ARCH
-            )
-        })?,
-    };
+    let target = detect_target(remote, port, user.clone(), key_path.clone())?;
+    let arch = target.arch;
+    let remote_media_dir = target.media_dir;
 
     let archive = prepare_bundle(&arch, &on_event)?;
 
@@ -197,6 +239,35 @@ struct RemoteProbe {
     media_dir: String,
 }
 
+/// 确定安装目标：远程主机走 SSH 探测，本机直接取当前架构。
+fn detect_target(
+    remote: Option<&str>,
+    port: Option<u16>,
+    user: Option<String>,
+    key_path: Option<String>,
+) -> Result<RemoteProbe, String> {
+    match remote {
+        Some(address) => probe_remote(
+            address,
+            port.unwrap_or(22),
+            user.as_deref().unwrap_or("root"),
+            key_path,
+        ),
+        None => {
+            let arch = normalize_arch(std::env::consts::ARCH).ok_or_else(|| {
+                format!(
+                    "当前系统架构 {} 不在支持范围，仅提供 x86_64 与 aarch64 安装包",
+                    std::env::consts::ARCH
+                )
+            })?;
+            Ok(RemoteProbe {
+                arch,
+                media_dir: String::new(),
+            })
+        }
+    }
+}
+
 /// 一次 SSH 探测拿到架构与可写的介质目录。
 fn probe_remote(
     host: &str,
@@ -256,10 +327,7 @@ pub(crate) fn normalize_arch(raw: &str) -> Option<String> {
 }
 
 /// 复用本机已生成的离线包，缺失或不完整时重新下载。
-fn prepare_bundle(
-    arch: &str,
-    on_event: &ProgressSink,
-) -> Result<PathBuf, String> {
+fn prepare_bundle(arch: &str, on_event: &ProgressSink) -> Result<PathBuf, String> {
     let directory = bundle_cache_dir()?;
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("无法创建离线包缓存目录：{error}"))?;
@@ -282,23 +350,24 @@ fn prepare_bundle(
     });
     let sink = Arc::clone(on_event);
     let progress_sink = move |progress: &DockerBundleProgress| {
-            let message = match progress.part.as_str() {
-                "compose" => "正在下载 Docker Compose".to_string(),
-                "engine" => "正在下载 Docker 引擎".to_string(),
-                _ => "正在准备离线包".to_string(),
-            };
-            sink(&DockerAutoInstallProgress {
-                stage: "download".to_string(),
-                message,
-                downloaded: progress.downloaded,
-                total: progress.total,
-            })
+        let message = match progress.part.as_str() {
+            "compose" => "正在下载 Docker Compose".to_string(),
+            "engine" => "正在下载 Docker 引擎".to_string(),
+            _ => "正在准备离线包".to_string(),
+        };
+        sink(&DockerAutoInstallProgress {
+            stage: "download".to_string(),
+            message,
+            downloaded: progress.downloaded,
+            total: progress.total,
+        })
     };
     let result = download_docker_bundle_blocking(
         arch.to_string(),
         archive.to_string_lossy().to_string(),
         &progress_sink,
-    )?;
+    )
+    .map_err(|error| format!("{error}（本机离线时，请在有网络的环境先点「提前下载」）"))?;
     Ok(PathBuf::from(result.path))
 }
 
@@ -333,6 +402,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn detects_local_architecture_without_network() {
+        let probe = detect_target(None, None, None, None).unwrap();
+        assert_eq!(
+            Some(probe.arch.as_str()),
+            normalize_arch(std::env::consts::ARCH).as_deref()
+        );
+        assert!(probe.media_dir.is_empty());
+    }
+
+    #[test]
     fn normalizes_reported_architectures() {
         assert_eq!(normalize_arch("x86_64").as_deref(), Some("x86_64"));
         assert_eq!(normalize_arch("AMD64").as_deref(), Some("x86_64"));
@@ -345,7 +424,10 @@ mod tests {
     fn falls_back_to_fixed_remote_media_directory() {
         assert_eq!(resolve_media_dir(None, ""), REMOTE_MEDIA_DIR);
         assert_eq!(resolve_media_dir(Some("  "), ""), REMOTE_MEDIA_DIR);
-        assert_eq!(resolve_media_dir(Some("relative/dir"), ""), REMOTE_MEDIA_DIR);
+        assert_eq!(
+            resolve_media_dir(Some("relative/dir"), ""),
+            REMOTE_MEDIA_DIR
+        );
         assert_eq!(resolve_media_dir(Some("/home/docker/"), ""), "/home/docker");
         assert_eq!(
             resolve_media_dir(None, "/home/deploy/deploy-media"),

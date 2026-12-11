@@ -57,6 +57,7 @@ pub fn run() {
             download_docker_bundle,
             upload_docker_bundle,
             install_docker_engine_auto,
+            predownload_docker_bundle,
             list_docker_offline_packages,
             download_docker_offline_package,
             load_offline_images,

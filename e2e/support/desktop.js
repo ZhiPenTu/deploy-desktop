@@ -226,6 +226,14 @@ export async function useDesktopBackend(
             };
           case 'upload_docker_bundle':
             return `${args.remoteDir}/docker-engine`;
+          case 'predownload_docker_bundle': {
+            const target = args.host ? 'aarch64' : 'x86_64';
+            return {
+              arch: target,
+              path: `/tmp/deploy-desktop/docker-bundles/docker-bundle-${target}.tgz`,
+              sizeBytes: 68 * 1024 * 1024
+            };
+          }
           case 'install_docker_engine_auto': {
             const steps = [
               { step: '1', status: 'success', message: '已找到 Docker 静态二进制包' },

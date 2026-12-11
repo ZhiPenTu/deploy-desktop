@@ -39,21 +39,18 @@
       :busy="busy"
       :env-error="envError"
       :env-data="envData"
-      :is-remote="isRemote"
-      :media-dir="config.mediaDir"
-      :installing-docker="installingDocker"
       :auto-installing="autoInstalling"
       :auto-install-message="autoInstallMessage"
       :auto-install-percent="autoInstallPercent"
       :auto-install-steps="autoInstallSteps"
+      :predownloading="predownloading"
+      :predownload-message="predownloadMessage"
+      :predownload-percent="predownloadPercent"
+      :predownload-error="predownloadError"
       :environment-ready="environmentReady"
-      :host="selectedHost"
-      :user="config.remoteUser"
-      :key-path="config.remoteKey"
       @recheck="checkEnvironment"
-      @install-docker="installDocker"
       @auto-install="autoInstallDocker"
-      @update:media-dir="config.mediaDir = $event"
+      @predownload="predownloadDocker"
       @previous="previousStep"
       @next="nextStep"
     />
@@ -225,11 +222,14 @@ const {
   envData,
   envError,
   checkingEnv,
-  installingDocker,
   autoInstalling,
   autoInstallMessage,
   autoInstallPercent,
   autoInstallSteps,
+  predownloading,
+  predownloadMessage,
+  predownloadPercent,
+  predownloadError,
   autoInstallError,
   artifactPicker,
   candidate,
@@ -274,8 +274,8 @@ const {
   testConnection,
   setupAccess,
   checkEnvironment,
-  installDocker,
   autoInstallDocker,
+  predownloadDocker,
   nextStep,
   previousStep,
   loadReview,
