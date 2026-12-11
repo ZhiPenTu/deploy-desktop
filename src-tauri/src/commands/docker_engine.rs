@@ -1,8 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
-use std::process::Command;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockerInstallStep {
     pub step: String,
@@ -28,251 +24,195 @@ pub async fn install_offline_docker_engine(
 pub(crate) fn install_offline_docker_engine_blocking(
     bundle_dir: String,
 ) -> Result<DockerInstallResult, String> {
-    let mut steps = Vec::new();
     let os = std::env::consts::OS;
 
     if os != "linux" {
         return Ok(DockerInstallResult {
             success: false,
             steps: vec![DockerInstallStep {
-                step: "系统架构检查".to_string(),
+                step: "1".to_string(),
                 status: "failed".to_string(),
-                message: format!("离线静默安装 Docker 引擎仅适用于 Linux x86_64 服务器，当前系统为 {}", os),
+                message: format!("离线安装 Docker 引擎仅适用于 Linux 服务器，当前系统为 {os}"),
             }],
             docker_version: None,
-            error_message: Some(format!("非 Linux 环境无需离线安装 systemd Docker 引擎 (当前: {})", os)),
+            error_message: Some(format!(
+                "非 Linux 环境无需离线安装 Docker 引擎 (当前: {os})"
+            )),
         });
     }
 
-    let bundle_path = Path::new(&bundle_dir);
-    let engine_dir = bundle_path.join("docker-engine");
-
-    // 步骤 1: 扫描离线安装包
-    let mut step1 = DockerInstallStep {
-        step: "1. 扫描 Docker 离线静态二进制包".to_string(),
-        status: "running".to_string(),
-        message: "正在查找 docker-*.tgz 或预解压文件...".to_string(),
-    };
-
-    if !engine_dir.exists() {
-        step1.status = "failed".to_string();
-        step1.message = format!("未找到离线安装目录: {}", engine_dir.display());
-        steps.push(step1);
-        return Ok(DockerInstallResult {
-            success: false,
-            steps,
-            docker_version: None,
-            error_message: Some("离线安装包缺失 docker-engine 目录".to_string()),
-        });
-    }
-
-    // 寻找 tgz 包或已存在的文件
-    let mut tarball_found = None;
-    if let Ok(entries) = fs::read_dir(&engine_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if let Some(ext) = p.extension() {
-                if ext == "tgz" || p.to_string_lossy().ends_with(".tar.gz") {
-                    tarball_found = Some(p);
-                    break;
-                }
-            }
-        }
-    }
-
-    step1.status = "success".to_string();
-    step1.message = format!("找到离线资源目录: {}", engine_dir.display());
-    steps.push(step1);
-
-    // 步骤 2: 解压二进制并复制到 /usr/bin
-    let mut step2 = DockerInstallStep {
-        step: "2. 安装 Docker 核心二进制文件".to_string(),
-        status: "running".to_string(),
-        message: "正在部署 dockerd, docker, containerd, runc 至 /usr/bin/ ...".to_string(),
-    };
-
-    if let Some(tgz) = tarball_found {
-        let extract_res = Command::new("tar")
-            .args(["-zxf", &tgz.to_string_lossy(), "-C", "/tmp"])
-            .output();
-        if let Err(e) = extract_res {
-            step2.status = "failed".to_string();
-            step2.message = format!("解压 Docker 二进制包失败: {}", e);
-            steps.push(step2);
-            return Ok(DockerInstallResult {
-                success: false,
-                steps,
-                docker_version: None,
-                error_message: Some("解压失败".to_string()),
-            });
-        }
-
-        // 将 /tmp/docker/* 复制到 /usr/bin/
-        let cp_res = Command::new("cp")
-            .args(["-a", "/tmp/docker/.", "/usr/bin/"])
-            .output();
-        if let Err(e) = cp_res {
-            step2.status = "failed".to_string();
-            step2.message = format!("复制二进制文件至 /usr/bin/ 失败 (请确认是否有 root 权限): {}", e);
-            steps.push(step2);
-            return Ok(DockerInstallResult {
-                success: false,
-                steps,
-                docker_version: None,
-                error_message: Some("权限不足或复制失败".to_string()),
-            });
-        }
+    let bundle = std::path::Path::new(&bundle_dir);
+    let mut engine_dir = bundle.join("docker-engine");
+    let mut extracted = None;
+    let archive = if bundle.is_file() {
+        Some(bundle.to_path_buf())
+    } else if !engine_dir.is_dir() {
+        find_bundle_archive(bundle)
     } else {
-        // 直接从 engine_dir 寻找 docker 可执行文件
-        let direct_docker = engine_dir.join("docker");
-        if direct_docker.exists() {
-            let cp_res = Command::new("cp")
-                .args(["-a", &format!("{}/.", engine_dir.display()), "/usr/bin/"])
-                .output();
-            if let Err(e) = cp_res {
-                step2.status = "failed".to_string();
-                step2.message = format!("复制文件失败: {}", e);
-                steps.push(step2);
-                return Ok(DockerInstallResult {
-                    success: false,
-                    steps,
-                    docker_version: None,
-                    error_message: Some("复制失败".to_string()),
-                });
-            }
-        } else {
-            step2.status = "failed".to_string();
-            step2.message = "未在离线目录中找到 docker 静态安装包或可执行文件".to_string();
-            steps.push(step2);
+        None
+    };
+    if let Some(archive) = archive {
+        // 本机场景下，界面生成的是一体安装包；这里在进程内解出 docker-engine，
+        // 避免要求用户先手工解压。
+        let temp = std::env::temp_dir().join(format!(
+            "deploy-docker-bundle-{}",
+            crate::core::backup::unique_suffix()
+        ));
+        std::fs::create_dir_all(&temp).map_err(|error| format!("无法创建临时目录：{error}"))?;
+        if let Err(error) = extract_archive(&archive, &temp) {
+            let _ = std::fs::remove_dir_all(&temp);
             return Ok(DockerInstallResult {
                 success: false,
-                steps,
+                steps: vec![DockerInstallStep {
+                    step: "1".to_string(),
+                    status: "failed".to_string(),
+                    message: error.clone(),
+                }],
                 docker_version: None,
-                error_message: Some("离线文件不完整".to_string()),
+                error_message: Some(error),
             });
         }
+        engine_dir = temp;
+        extracted = Some(engine_dir.clone());
     }
-
-    // 安装 docker-compose 单文件插件
-    let compose_src = engine_dir.join("docker-compose");
-    if compose_src.exists() {
-        let _ = fs::create_dir_all("/usr/local/bin");
-        let _ = fs::create_dir_all("/usr/libexec/docker/cli-plugins");
-        let _ = Command::new("cp").args([&compose_src.to_string_lossy(), "/usr/local/bin/docker-compose"]).output();
-        let _ = Command::new("chmod").args(["+x", "/usr/local/bin/docker-compose"]).output();
-        let _ = Command::new("cp").args([&compose_src.to_string_lossy(), "/usr/libexec/docker/cli-plugins/docker-compose"]).output();
-        let _ = Command::new("chmod").args(["+x", "/usr/libexec/docker/cli-plugins/docker-compose"]).output();
+    let script = format!(
+        "ENGINE_DIR={}\nexport ENGINE_DIR\n{}",
+        crate::core::shell::quote(&engine_dir.to_string_lossy()),
+        crate::commands::docker_bundle::install_script()
+    );
+    let mut command = std::process::Command::new("sh");
+    command.arg("-c").arg(&script);
+    let output = crate::core::process::run(
+        command,
+        crate::core::process::Input::Bytes(vec![]),
+        crate::core::process::Options {
+            timeout: std::time::Duration::from_secs(600),
+            ..crate::core::process::Options::default()
+        },
+    )?;
+    if let Some(path) = extracted {
+        let _ = std::fs::remove_dir_all(path);
     }
-
-    step2.status = "success".to_string();
-    step2.message = "Docker 与 Compose 二进制部署完成并赋予执行权限".to_string();
-    steps.push(step2);
-
-    // 步骤 3: 注册 systemd 服务并配置守护进程
-    let mut step3 = DockerInstallStep {
-        step: "3. 配置 systemd 服务与 Daemon 参数".to_string(),
-        status: "running".to_string(),
-        message: "正在写入 /etc/systemd/system/docker.service 与 daemon.json ...".to_string(),
-    };
-
-    let docker_service_content = r#"[Unit]
-Description=Docker Application Container Engine
-Documentation=https://docs.docker.com
-After=network-online.target firewalld.service containerd.service
-Wants=network-online.target
-
-[Service]
-Type=notify
-ExecStart=/usr/bin/dockerd
-ExecReload=/bin/kill -s HUP $MAINPID
-TimeoutSec=0
-RestartSec=2
-Restart=always
-LimitNOFILE=infinity
-LimitNPROC=infinity
-LimitCORE=infinity
-TasksMax=infinity
-Delegate=yes
-KillMode=process
-OOMScoreAdjust=-500
-
-[Install]
-WantedBy=multi-user.target
-"#;
-
-    let _ = fs::write("/etc/systemd/system/docker.service", docker_service_content);
-
-    // 写入默认 daemon.json (优化日志轮转与数据存储)
-    let _ = fs::create_dir_all("/etc/docker");
-    let daemon_json = r#"{
-  "log-driver": "json-file",
-  "log-opts": {
-    "max-size": "100m",
-    "max-file": "3"
-  },
-  "live-restore": true
-}
-"#;
-    let _ = fs::write("/etc/docker/daemon.json", daemon_json);
-
-    step3.status = "success".to_string();
-    step3.message = "Systemd 单元配置及日志策略写入完成".to_string();
-    steps.push(step3);
-
-    // 步骤 4: 重载并拉起 Docker 服务
-    let mut step4 = DockerInstallStep {
-        step: "4. 启动 Docker 服务并验证运行状态".to_string(),
-        status: "running".to_string(),
-        message: "正在执行 systemctl daemon-reload && systemctl enable --now docker ...".to_string(),
-    };
-
-    let _ = Command::new("systemctl").arg("daemon-reload").output();
-    let start_res = Command::new("systemctl").args(["enable", "--now", "docker"]).output();
-
-    if let Err(e) = start_res {
-        step4.status = "failed".to_string();
-        step4.message = format!("启动 docker 服务失败: {}", e);
-        steps.push(step4);
-        return Ok(DockerInstallResult {
-            success: false,
-            steps,
-            docker_version: None,
-            error_message: Some(format!("启动失败: {}", e)),
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let mut steps = Vec::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("STEP|") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.splitn(3, '|').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        steps.push(DockerInstallStep {
+            step: parts[0].to_string(),
+            status: parts[1].to_string(),
+            message: parts[2].to_string(),
         });
     }
+    if steps.is_empty() {
+        steps.push(DockerInstallStep {
+            step: "1".to_string(),
+            status: "failed".to_string(),
+            message: if stderr.is_empty() {
+                "安装脚本没有返回执行结果".to_string()
+            } else {
+                stderr.clone()
+            },
+        });
+    }
+    let docker_version = stdout
+        .lines()
+        .find(|line| line.contains("Docker 守护进程运行正常"))
+        .map(str::to_string);
+    Ok(DockerInstallResult {
+        success: output.status.success(),
+        steps,
+        docker_version,
+        error_message: if output.status.success() {
+            None
+        } else if stderr.is_empty() {
+            Some("Docker 安装未完成".to_string())
+        } else {
+            Some(stderr)
+        },
+    })
+}
 
-    // 等待 2 秒后探测 docker info
-    std::thread::sleep(std::time::Duration::from_millis(2000));
-    let info_res = super::docker_setup::docker_command().arg("info").output();
-    let version_res = super::docker_setup::docker_command().arg("--version").output();
+fn find_bundle_archive(bundle: &std::path::Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(bundle).ok()?;
+    entries.flatten().map(|entry| entry.path()).find(|path| {
+        path.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("docker-bundle-") && name.ends_with(".tgz"))
+    })
+}
 
-    let ver_str = version_res
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string());
+fn extract_archive(archive: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    let file = std::fs::File::open(archive).map_err(|error| format!("无法读取离线包：{error}"))?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    let mut entries = archive
+        .entries()
+        .map_err(|error| format!("离线包无法解包：{error}"))?;
+    for entry in &mut entries {
+        let mut entry = entry.map_err(|error| format!("离线包内容异常：{error}"))?;
+        entry
+            .unpack_in(target)
+            .map_err(|error| format!("解包离线包失败：{error}"))?;
+    }
+    Ok(())
+}
 
-    if let Ok(info) = info_res {
-        if info.status.success() {
-            step4.status = "success".to_string();
-            step4.message = format!("Docker 守护进程成功拉起并处于正常活跃状态 ({})", ver_str.as_deref().unwrap_or(""));
-            steps.push(step4);
-            return Ok(DockerInstallResult {
-                success: true,
-                steps,
-                docker_version: ver_str,
-                error_message: None,
-            });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_bundle(dir: &std::path::Path) -> std::path::PathBuf {
+        let archive_path = dir.join("docker-bundle-x86_64.tgz");
+        let file = std::fs::File::create(&archive_path).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for name in ["docker-24.0.9.tgz", "docker-compose", "manifest.json"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, std::io::empty())
+                .unwrap();
         }
+        builder.into_inner().unwrap().finish().unwrap();
+        archive_path
     }
 
-    step4.status = "failed".to_string();
-    step4.message = "Docker 守护进程启动超时，请使用 journalctl -u docker 检查日志".to_string();
-    steps.push(step4);
+    #[test]
+    fn finds_generated_bundle_archive_in_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "docker-engine-test-{}",
+            crate::core::backup::unique_suffix()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = write_bundle(&root);
+        assert_eq!(find_bundle_archive(&root), Some(archive));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
-    Ok(DockerInstallResult {
-        success: false,
-        steps,
-        docker_version: ver_str,
-        error_message: Some("Docker 启动检测失败".to_string()),
-    })
+    #[test]
+    fn extracts_bundle_into_target_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "docker-engine-extract-{}",
+            crate::core::backup::unique_suffix()
+        ));
+        let target = root.join("engine");
+        std::fs::create_dir_all(&target).unwrap();
+        let archive = write_bundle(&root);
+        extract_archive(&archive, &target).unwrap();
+        assert!(target.join("docker-24.0.9.tgz").is_file());
+        assert!(target.join("docker-compose").is_file());
+        assert!(target.join("manifest.json").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

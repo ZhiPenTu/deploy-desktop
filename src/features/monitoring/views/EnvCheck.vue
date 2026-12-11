@@ -105,16 +105,17 @@
         </div>
       </div>
 
-      <div v-if="!env.docker_running" class="install-prompt">
+      <div v-if="!env.docker_running || !env.compose_installed" class="install-prompt">
         <el-alert
-          title="宿主机未运行 Docker 守护进程"
-          description="可使用安装包内的 Docker 静态二进制安装程序，离线注册并启动 systemd 服务。"
+          title="Docker 或 Compose 未就绪"
+          description="可使用离线一体安装包安装 Docker 引擎与 Compose，支持 systemd、SysV 与 SELinux 环境。"
           type="warning"
           show-icon
           :closable="false"
         />
         <div class="install-action">
-          <el-button type="primary" :loading="installing" @click="handleInstallDocker">
+          <el-button :disabled="installing" @click="bundleVisible = true">生成一体安装包</el-button>
+          <el-button type="primary" :loading="installing" @click="handleInstallDocker()">
             执行离线安装 Docker 引擎
           </el-button>
         </div>
@@ -167,6 +168,17 @@
         </div>
       </div>
     </div>
+    <DockerBundleDialog
+      v-model:visible="bundleVisible"
+      :is-remote="isRemote"
+      :host="host"
+      :user="credential?.username || connection.remoteUser || 'root'"
+      :key-path="credential?.privateKeyPath || connection.remoteKey || ''"
+      :media-dir="connection.mediaDir"
+      :preferred-arch="env?.arch || ''"
+      @uploaded="onBundleUploaded"
+      @installed="onBundleInstalled"
+    />
   </div>
 </template>
 
@@ -192,6 +204,7 @@ import {
 import { credentialById } from '../../connections/state.js';
 import { projectState } from '../../../config/project.js';
 import { createRequestScope } from '../../../shared/async/requestScope.js';
+import DockerBundleDialog from '../../deployment/components/DockerBundleDialog.vue';
 
 const props = defineProps({
   host: {
@@ -209,6 +222,7 @@ defineEmits(['go-hosts']);
 const isRemote = computed(() => props.host?.kind !== 'local');
 const loading = ref(false);
 const installing = ref(false);
+const bundleVisible = ref(false);
 const env = ref(null);
 const readError = ref('');
 const envRequests = createRequestScope();
@@ -256,19 +270,23 @@ const fetchEnv = async () => {
   }
 };
 
-const handleInstallDocker = async () => {
+const handleInstallDocker = async (sourceDir) => {
   installing.value = true;
   try {
+    const mediaDir =
+      (typeof sourceDir === 'string' && sourceDir) ||
+      props.connection.mediaDir ||
+      props.connection.bundleDir;
     if (isRemote.value) {
       await installRemoteDockerEngine(
         props.host.address,
         props.host.port || 22,
         credential.value?.username || props.connection.remoteUser || 'root',
         credential.value?.privateKeyPath || props.connection.remoteKey || null,
-        props.connection.bundleDir
+        mediaDir
       );
     } else {
-      await installOfflineDockerEngine(props.connection.bundleDir);
+      await installOfflineDockerEngine(mediaDir);
     }
     await fetchEnv();
   } catch (e) {
@@ -276,6 +294,17 @@ const handleInstallDocker = async () => {
   } finally {
     installing.value = false;
   }
+};
+
+const onBundleUploaded = (directory) => {
+  const mediaDir = String(directory || '').replace(/\/docker-engine$/, '');
+  if (mediaDir && props.connection) props.connection.mediaDir = mediaDir;
+};
+
+const onBundleInstalled = (target) => {
+  const mediaDir = String(target || '').replace(/\/docker-engine$/, '');
+  if (mediaDir && props.connection) props.connection.mediaDir = mediaDir;
+  handleInstallDocker(mediaDir);
 };
 
 watch(

@@ -49,7 +49,7 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
     }
   }
 
-  async function installDocker() {
+  async function installDocker(sourceDir) {
     try {
       await ElMessageBox.confirm(
         `将在 ${targetLabel.value} 安装并启动 Docker 引擎，可能修改系统服务配置。`,
@@ -62,15 +62,16 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
     installingDocker.value = true;
     try {
       desktopGuard();
+      const mediaDir = typeof sourceDir === 'string' && sourceDir ? sourceDir : config.mediaDir;
       const response = isRemote.value
         ? await installRemoteDockerEngine(
             config.remoteHost,
             config.remotePort,
             config.remoteUser,
             config.remoteKey || null,
-            config.mediaDir
+            mediaDir
           )
-        : await installOfflineDockerEngine(config.mediaDir);
+        : await installOfflineDockerEngine(mediaDir);
       if (!response.success) throw new Error(response.error_message || 'Docker 安装失败');
       await checkEnvironment();
     } catch (error) {

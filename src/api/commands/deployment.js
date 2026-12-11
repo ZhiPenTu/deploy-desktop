@@ -8,6 +8,29 @@ export async function installRemoteDockerEngine(host, port, user, keyPath, bundl
   return await invokeDesktop("install_remote_docker_engine", { host, port, user, keyPath, bundleDir });
 }
 
+export async function listDockerBundleArchitectures() {
+  return await invokeRead("list_docker_bundle_architectures");
+}
+
+export async function downloadDockerBundle(arch, savePath, onProgress) {
+  return await invokeWithProgress(
+    "download_docker_bundle",
+    { arch, savePath },
+    onProgress
+  );
+}
+
+export async function uploadDockerBundle(host, port, user, keyPath, localPath, remoteDir) {
+  return await invokeDesktop("upload_docker_bundle", {
+    host,
+    port,
+    user,
+    keyPath,
+    localPath,
+    remoteDir
+  });
+}
+
 export async function listDockerOfflinePackages() {
   return await invokeRead("list_docker_offline_packages");
 }

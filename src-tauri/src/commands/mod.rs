@@ -9,6 +9,7 @@ pub mod deployment_backup;
 pub mod deployment_tx;
 pub mod deployment_images;
 pub mod deployment_image_bindings;
+pub mod docker_bundle;
 pub mod docker_download;
 pub mod docker_engine;
 pub mod docker_ops;

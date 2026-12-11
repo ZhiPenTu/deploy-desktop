@@ -181,7 +181,7 @@ test('离线 Docker 引擎可下载对应平台的安装包', async ({ page }) =
   await page.getByRole('button', { name: '下一步：检测环境' }).click();
 
   const environment = page.locator('.step-card').first();
-  await expect(environment.getByText('安装离线 Docker 引擎')).toBeVisible();
+  await expect(environment.getByText('安装离线 Docker 与 Compose')).toBeVisible();
   await environment.getByRole('button', { name: '下载离线包', exact: true }).click();
 
   const dialog = page.getByRole('dialog', { name: '下载 Docker 离线包' });
@@ -215,6 +215,64 @@ test('离线 Docker 引擎可下载对应平台的安装包', async ({ page }) =
     build: '244584'
   });
   expect(problems).toEqual([]);
+});
+
+test('一体安装包可选择 AMD64 与 ARM64 并生成离线包', async ({ page }) => {
+  const problems = [];
+  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
+
+  await useDesktopBackend(page, {
+    hosts: [localHost],
+    projects: [localProject],
+    activeProjectId: localProject.id,
+    localEnv: offlineEnv,
+    dialogPath: '/tmp/downloads/docker-bundle-aarch64.tgz'
+  });
+  await openWizard(page);
+  await page.getByRole('button', { name: '下一步：检测环境' }).click();
+
+  const environment = page.locator('.step-card').first();
+  await environment.getByRole('button', { name: '生成一体安装包', exact: true }).click();
+
+  const dialog = page.getByRole('dialog', { name: '准备 Docker 一体安装包' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('Docker 24.0.9 / Compose 2.24.7');
+  await expect(dialog.getByRole('radio', { name: 'AMD64（x86_64）' })).toBeChecked();
+  await dialog.getByText('ARM64（aarch64）', { exact: true }).click();
+  await expect(dialog.getByRole('radio', { name: 'ARM64（aarch64）' })).toBeChecked();
+  await dialog.getByRole('button', { name: '选择位置' }).click();
+  await dialog.getByRole('button', { name: '生成离线包' }).click();
+
+  await expect(dialog.getByText('离线包已生成', { exact: true })).toBeVisible();
+  await expect(dialog).toContainText('/tmp/downloads/docker-bundle-aarch64.tgz');
+  await expect(dialog).toContainText('bundle-digest');
+
+  const call = await page.evaluate(() =>
+    window.__deployTestCalls.find((item) => item.command === 'download_docker_bundle')
+  );
+  expect(call.args).toMatchObject({
+    arch: 'aarch64',
+    savePath: '/tmp/downloads/docker-bundle-aarch64.tgz'
+  });
+  expect(problems).toEqual([]);
+});
+
+test('一体安装包按目标主机架构预选 ARM64', async ({ page }) => {
+  await useDesktopBackend(page, {
+    hosts: [localHost],
+    projects: [localProject],
+    activeProjectId: localProject.id,
+    localEnv: { ...offlineEnv, arch: 'aarch64', os_release: 'Kylin V10' }
+  });
+  await openWizard(page);
+  await page.getByRole('button', { name: '下一步：检测环境' }).click();
+
+  const environment = page.locator('.step-card').first();
+  await environment.getByRole('button', { name: '生成一体安装包', exact: true }).click();
+
+  const dialog = page.getByRole('dialog', { name: '准备 Docker 一体安装包' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole('radio', { name: 'ARM64（aarch64）' })).toBeChecked();
 });
 
 const demoPreparedBundle = {

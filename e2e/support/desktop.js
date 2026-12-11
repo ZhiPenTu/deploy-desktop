@@ -192,6 +192,40 @@ export async function useDesktopBackend(
               sizeBytes: 623748528,
               sha256: 'test-digest'
             };
+          case 'list_docker_bundle_architectures':
+            return {
+              architectures: [
+                {
+                  arch: 'x86_64',
+                  label: 'AMD64（x86_64）',
+                  engineVersion: '24.0.9',
+                  composeVersion: '2.24.7',
+                  engineFile: 'docker-24.0.9.tgz',
+                  composeFile: 'docker-compose'
+                },
+                {
+                  arch: 'aarch64',
+                  label: 'ARM64（aarch64）',
+                  engineVersion: '24.0.9',
+                  composeVersion: '2.24.7',
+                  engineFile: 'docker-24.0.9.tgz',
+                  composeFile: 'docker-compose'
+                }
+              ],
+              defaultArch: 'x86_64',
+              downloadDir: '/tmp/downloads'
+            };
+          case 'download_docker_bundle':
+            return {
+              arch: args.arch,
+              path: args.savePath,
+              sizeBytes: 134217728,
+              sha256: 'bundle-digest',
+              engineSha256: 'engine-digest',
+              composeSha256: 'compose-digest'
+            };
+          case 'upload_docker_bundle':
+            return `${args.remoteDir}/docker-engine`;
           case 'get_containers_status':
             return state.containers.map((item) => ({ ...item }));
           case 'get_remote_containers_status':

@@ -39,6 +39,9 @@ export {
 export {
   installOfflineDockerEngine,
   installRemoteDockerEngine,
+  listDockerBundleArchitectures,
+  downloadDockerBundle,
+  uploadDockerBundle,
   listDockerOfflinePackages,
   downloadDockerOfflinePackage,
   loadOfflineImages,

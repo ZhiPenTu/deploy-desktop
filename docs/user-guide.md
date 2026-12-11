@@ -275,7 +275,12 @@
 
 环境检测读取目标主机的系统资源、Docker、Compose 以及清单声明的服务端口。Docker 或 Compose 未就绪时不能继续；端口被占用时会列出占用情况，便于提前处理。
 
-Docker 未就绪时，可在「安装离线 Docker 引擎」右侧打开「下载离线包」，选择 Linux、Windows 或 macOS 及对应版本，把 Docker 官方安装包保存到本机。Linux 包可放入离线介质目录的 `docker-engine` 子目录后执行离线安装；Windows 与 macOS 安装包需要自行运行。下载完成不代表安装完成，也不会改变当前检测结果。
+Docker 或 Compose 未就绪时，「安装离线 Docker 与 Compose」提供两种准备方式：
+
+- 「生成一体安装包」：选择目标架构（AMD64 或 ARM64），应用自动下载 Docker 引擎与 Compose 并组装为单个 `.tgz`。远程目标可直接上传并解压到离线介质目录的 `docker-engine`，本机目标可直接指向该压缩包安装。
+- 「下载离线包」：分别下载 Docker 官方安装包。Linux 包需自行放入离线介质目录的 `docker-engine`，并额外准备 `docker-compose` 单文件；Windows 与 macOS 安装包需要自行运行。
+
+一体安装包固定使用 Docker 24.0.9 与 Compose v2.24.7，安装脚本兼容 systemd、SysV init、SELinux、cgroup v1/v2，并在缺少 iptables 时自动关闭 Docker 的 iptables 管理。非 root 用户需要具备免密 sudo。下载完成不代表安装完成，也不会改变当前检测结果。
 
 ### 8.3 选择制品
 

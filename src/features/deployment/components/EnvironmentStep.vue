@@ -40,11 +40,20 @@
           {{ safeText(issue) }}
         </li>
       </ul>
-      <el-collapse v-if="!envData.docker_running" class="optional-panel">
+      <el-collapse v-if="!environmentReady" class="optional-panel">
         <el-collapse-item name="docker">
           <template #title>
             <div class="collapse-title">
-              <span>安装离线 Docker 引擎</span>
+              <span>安装离线 Docker 与 Compose</span>
+              <el-button
+                link
+                type="primary"
+                size="small"
+                :disabled="busy"
+                @click.stop="bundleVisible = true"
+              >
+                生成一体安装包
+              </el-button>
               <el-button
                 link
                 type="primary"
@@ -58,7 +67,8 @@
             </div>
           </template>
           <p class="field-hint">
-            请填写{{ isRemote ? '目标主机' : '本机' }}上的离线介质目录，目录中需包含 Docker 安装包。
+            请填写{{ isRemote ? '目标主机' : '本机' }}上的离线介质目录，目录中的 docker-engine
+            需包含 Docker 与 Compose。也可先生成一体安装包，再上传到该目录。
           </p>
           <div class="input-row">
             <el-input
@@ -81,6 +91,17 @@
         v-model:visible="downloadVisible"
         :media-dir="mediaDir"
         :is-remote="isRemote"
+      />
+      <DockerBundleDialog
+        v-model:visible="bundleVisible"
+        :is-remote="isRemote"
+        :host="host"
+        :user="user"
+        :key-path="keyPath"
+        :media-dir="mediaDir"
+        :preferred-arch="envData?.arch || ''"
+        @uploaded="onBundleUploaded"
+        @installed="onBundleInstalled"
       />
       <el-table :data="envData.ports || []" size="small" empty-text="暂无需检查的端口">
         <el-table-column prop="port" label="端口" width="90" />
@@ -110,6 +131,7 @@ import { ref } from 'vue';
 import { ArrowRight, Download } from '@element-plus/icons-vue';
 import { safeText } from '../domain/errors.js';
 import DockerOfflineDownloadDialog from './DockerOfflineDownloadDialog.vue';
+import DockerBundleDialog from './DockerBundleDialog.vue';
 
 defineProps({
   targetLabel: { type: String, default: '' },
@@ -120,7 +142,10 @@ defineProps({
   isRemote: { type: Boolean, default: false },
   mediaDir: { type: String, default: '' },
   installingDocker: { type: Boolean, default: false },
-  environmentReady: { type: Boolean, default: false }
+  environmentReady: { type: Boolean, default: false },
+  host: { type: Object, default: null },
+  user: { type: String, default: '' },
+  keyPath: { type: String, default: '' }
 });
 
 const emit = defineEmits([
@@ -132,6 +157,18 @@ const emit = defineEmits([
 ]);
 
 const downloadVisible = ref(false);
+const bundleVisible = ref(false);
+
+function onBundleUploaded(directory) {
+  emit('update:media-dir', String(directory || '').replace(/\/docker-engine$/, ''));
+}
+
+function onBundleInstalled(target) {
+  // 安装入口接收的是离线介质目录，安装器自己拼接 docker-engine。
+  const directory = String(target || '').replace(/\/docker-engine$/, '');
+  emit('update:media-dir', directory);
+  emit('install-docker', directory);
+}
 </script>
 
 <style scoped>
