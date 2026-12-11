@@ -1,6 +1,6 @@
 [package]
 name = "deploy-desktop"
-version = "0.3.51"
+version = "0.3.52"
 description = "Cross-platform offline deployment console with registry manifest support"
 authors = ["deploy-desktop contributors"]
 edition = "2021"
