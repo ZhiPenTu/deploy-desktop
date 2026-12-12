@@ -446,6 +446,15 @@ export async function useDesktopBackend(
             });
           case 'open_local_directory':
             return null;
+          case 'setup_managed_host_access':
+            return {
+              success: false,
+              host: '192.0.2.10',
+              user: 'deploy',
+              latencyMs: null,
+              message:
+                '自动下发公钥失败: Windows 不支持使用密码自动下发公钥，请改用密钥登录，或手动将公钥添加到目标机\n请手动将以下公钥追加到远程的 ~/.ssh/authorized_keys:\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPublicKeyOnly deploy@test'
+            };
           case 'open_ssh_terminal':
             return null;
           case 'scan_offline_packages':

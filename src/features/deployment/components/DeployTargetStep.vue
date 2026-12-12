@@ -49,7 +49,12 @@
           <el-button :loading="settingKey" :disabled="busy" @click="emit('setup-access')">
             配置免密登录
           </el-button>
-          <span v-if="sshMessage" :class="sshOk ? 'text-success' : 'text-danger'">{{ sshMessage }}</span>
+          <div v-if="sshMessage" class="ssh-result">
+            <span :class="sshOk ? 'text-success' : 'text-danger'">{{ sshMessage }}</span>
+            <el-button v-if="sshPublicKey" size="small" @click="copySshPublicKey">
+              复制公钥
+            </el-button>
+          </div>
         </div>
       </el-form-item>
     </el-form>
@@ -64,9 +69,11 @@
 </template>
 
 <script setup>
+import { computed } from 'vue';
+import { ElMessage } from 'element-plus';
 import { ArrowRight, FolderOpened } from '@element-plus/icons-vue';
 
-defineProps({
+const props = defineProps({
   hasProject: { type: Boolean, default: false },
   projects: { type: Array, default: () => [] },
   selectedProjectId: { type: String, default: '' },
@@ -91,6 +98,22 @@ const emit = defineEmits([
   'setup-access',
   'next'
 ]);
+const sshPublicKey = computed(() => {
+  const match = String(props.sshMessage || '').match(
+    /(?:^|\n)(ssh-(?:ed25519|rsa)\s+[A-Za-z0-9+/=]+(?:\s+[^\n]+)?)/
+  );
+  return match ? match[1].trim() : '';
+});
+
+async function copySshPublicKey() {
+  if (!sshPublicKey.value) return;
+  try {
+    await navigator.clipboard.writeText(sshPublicKey.value);
+    ElMessage.success('公钥已复制');
+  } catch {
+    ElMessage.error('复制失败，请手动选择公钥');
+  }
+}
 </script>
 
 <style scoped>
@@ -187,5 +210,16 @@ h3 {
   .step-footer {
     flex-wrap: wrap;
   }
+}
+.ssh-result {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.6;
 }
 </style>

@@ -132,7 +132,11 @@
         <el-icon><CircleCheck v-if="resultOk" /><CircleClose v-else /></el-icon>
         <pre>{{ resultMessage }}</pre>
       </div>
+      <p v-if="resultPublicKey" class="field-hint">
+        复制公钥后追加到目标机的 ~/.ssh/authorized_keys。Windows 无法用密码自动下发公钥时，需要手动添加一次。
+      </p>
       <template #footer>
+        <el-button v-if="resultPublicKey" @click="copyPublicKey">复制公钥</el-button>
         <el-button type="primary" @click="resultVisible = false">知道了</el-button>
       </template>
     </el-dialog>
@@ -171,6 +175,23 @@ const resultVisible = ref(false);
 const resultTitle = ref('');
 const resultMessage = ref('');
 const resultOk = ref(false);
+const resultPublicKey = computed(() => {
+  const match = String(resultMessage.value).match(
+    /(?:^|\n)(ssh-(?:ed25519|rsa)\s+[A-Za-z0-9+/=]+(?:\s+[^\n]+)?)/
+  );
+  return match ? match[1].trim() : '';
+});
+
+async function copyPublicKey() {
+  if (!resultPublicKey.value) return;
+  try {
+    await navigator.clipboard.writeText(resultPublicKey.value);
+    ElMessage.success('公钥已复制');
+  } catch {
+    ElMessage.error('复制失败，请手动选择公钥');
+  }
+}
+
 
 const hosts = computed(() => connectionInventory.hosts);
 const projectHostId = computed(() => projectState.project?.hostId || '');

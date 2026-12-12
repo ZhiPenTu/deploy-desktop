@@ -87,6 +87,26 @@ test('部署向导展示完整步骤条并标记当前步骤', async ({ page }) 
   expect(problems).toEqual([]);
 });
 
+test('部署向导免密配置失败时展示并复制公钥', async ({ page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const project = { ...localProject, id: 'remote-access-project', hostId: remoteHost.id };
+  await useDesktopBackend(page, {
+    hosts: [remoteHost],
+    credentials: [sshCredential],
+    projects: [project],
+    activeProjectId: project.id,
+    remoteEnv: localEnv
+  });
+  await openWizard(page);
+
+  await page.getByRole('button', { name: '配置免密登录' }).click();
+  await page.locator('.el-message-box').getByRole('button', { name: '开始配置' }).click();
+  const result = page.locator('.ssh-result');
+  await expect(result).toContainText('ssh-ed25519');
+  await result.getByRole('button', { name: '复制公钥' }).click();
+  await expect(page.locator('.el-message__content').last()).toContainText('公钥已复制');
+});
+
 test('部署目标与环境检测步骤展示项目、主机与环境指标', async ({ page }) => {
   const problems = [];
   page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));

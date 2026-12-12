@@ -38,6 +38,20 @@ test('已保存的远程主机显示地址与凭证', async ({ page }) => {
   await expect(card.getByRole('button', { name: '测试连接' })).toBeVisible();
 });
 
+test('免密配置失败时可复制公钥', async ({ page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await useDesktopBackend(page, { hosts: [remoteHost], credentials: [sshCredential] });
+  await openHosts(page);
+
+  await page.locator('.host-card').getByRole('button', { name: '配置免密' }).click();
+  const dialog = page.locator('.el-dialog').filter({ hasText: '免密配置未完成' });
+  await expect(dialog).toContainText('ssh-ed25519');
+  await expect(dialog.getByRole('button', { name: '复制公钥' })).toBeVisible();
+  await dialog.getByRole('button', { name: '复制公钥' }).click();
+  await expect(page.locator('.el-message__content').last()).toContainText('公钥已复制');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain('ssh-ed25519');
+});
+
 test('删除主机时取消确认不会移除主机', async ({ page }) => {
   await useDesktopBackend(page, { hosts: [remoteHost], credentials: [sshCredential] });
   await openHosts(page);

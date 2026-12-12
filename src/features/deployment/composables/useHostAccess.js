@@ -17,7 +17,7 @@ export function useHostAccess({ config, targetLabel, desktopGuard }) {
       desktopGuard();
       const response = await testManagedHostConnection(config.activeHostId);
       sshOk.value = Boolean(response.success);
-      sshMessage.value = response.success ? '连接正常' : '连接未通过，请检查凭证与网络。';
+      sshMessage.value = response.message || (response.success ? '连接正常' : '连接未通过，请检查凭证与网络。');
     } catch (error) {
       sshOk.value = false;
       sshMessage.value = failureText(error, '连接检查');
@@ -41,7 +41,7 @@ export function useHostAccess({ config, targetLabel, desktopGuard }) {
       desktopGuard();
       const response = await setupManagedHostAccess(config.activeHostId);
       sshOk.value = Boolean(response.success);
-      sshMessage.value = response.success ? '免密登录已配置' : '配置未完成，请检查凭证后重试。';
+      sshMessage.value = response.message || (response.success ? '免密登录已配置' : '配置未完成，请检查凭证后重试。');
     } catch (error) {
       sshOk.value = false;
       sshMessage.value = failureText(error, '配置免密登录');
