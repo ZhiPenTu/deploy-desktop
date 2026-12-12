@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "deploy-desktop"
-version = "0.3.61"
+version = "0.3.62"
 dependencies = [
  "chrono",
  "dirs",
