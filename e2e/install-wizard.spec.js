@@ -128,6 +128,26 @@ test('部署目标与环境检测步骤展示项目、主机与环境指标', as
   expect(problems).toEqual([]);
 });
 
+test('选择部署制品时默认使用项目已绑定的制品源', async ({ page }) => {
+  const project = { ...localProject, sourceId: 'src-standard' };
+  await useDesktopBackend(page, {
+    hosts: [localHost],
+    projects: [project],
+    activeProjectId: project.id,
+    localEnv,
+    artifactSources: [
+      { id: 'src-400m', name: '400m', type: 'yunxiaoFlow' },
+      { id: 'src-standard', name: '标准版流水线', type: 'yunxiaoFlow' }
+    ]
+  });
+  await openWizard(page);
+  await page.getByRole('button', { name: '下一步：检测环境' }).click();
+  await page.getByRole('button', { name: '下一步：选择制品' }).click();
+  const sourceSelect = page.locator('.wizard-artifact-picker .el-select').first();
+  await expect(sourceSelect).toContainText('标准版流水线');
+  await expect(sourceSelect).not.toContainText('400m');
+});
+
 test('一键安装自动完成 Docker 与 Compose 安装并重新检测', async ({ page }) => {
   const problems = [];
   page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));

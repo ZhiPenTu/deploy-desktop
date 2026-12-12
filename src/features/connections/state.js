@@ -15,6 +15,7 @@ import { errorText } from '../../shared/errors.js';
 export const connection = reactive({
   mode: 'remote',
   projectId: '',
+  sourceId: '',
   bundleDir: '',
   mediaDir: '',
   deployDir: '',
@@ -118,10 +119,12 @@ export function syncConnectionFromProject() {
     connection.mediaDir = '';
     connection.deployDir = '';
     connection.installDir = '';
+    connection.sourceId = '';
     applyHost('');
     return;
   }
   connection.projectId = project.id;
+  connection.sourceId = project.sourceId || '';
   connection.installDir = project.installDir || '';
   connection.deployDir = projectState.deployDir || project.installDir || '';
   connection.bundleDir = project.lastBundleDir || '';

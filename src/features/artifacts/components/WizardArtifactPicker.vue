@@ -129,6 +129,15 @@ const preparationLabel = computed(() => prepareActionLabel(candidate.value));
 const preparationHint = computed(() => prepareActionHint(candidate.value));
 
 watch(busy, (value) => emit('busy-change', value), { flush: 'sync' });
+watch(
+  () => props.connection?.sourceId,
+  (value) => {
+    const preferred = String(value || '').trim();
+    if (preferred && sources.value.some((source) => source.id === preferred)) {
+      sourceId.value = preferred;
+    }
+  }
+);
 watch(sourceId, () => {
   release.value = null;
   versions.value = [];
@@ -189,7 +198,10 @@ async function applyPreset(preset) {
 async function readSources() {
   sources.value = await listArtifactSources();
   if (!sources.value.some((source) => source.id === sourceId.value)) {
-    sourceId.value = sources.value[0]?.id || '';
+    const preferred = String(props.connection?.sourceId || '').trim();
+    sourceId.value = sources.value.some((source) => source.id === preferred)
+      ? preferred
+      : sources.value[0]?.id || '';
   }
 }
 

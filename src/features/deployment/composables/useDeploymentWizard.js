@@ -376,7 +376,8 @@ export function useDeploymentWizard(config, emit) {
     'remotePort',
     'remoteUser',
     'remoteKey',
-    'installDir'
+    'installDir',
+    'sourceId'
   ];
   const connectionSnapshot = () => connectionKeys.map((key) => String(config[key] ?? ''));
   let lastConnection = connectionSnapshot();
