@@ -3,7 +3,7 @@
     <div class="section-heading">
       <div>
         <h3>检测目标环境</h3>
-        <p class="desc">检查 {{ targetLabel }} 的系统资源、Docker、Compose 与端口占用。</p>
+        <p class="desc">检查 {{ targetLabel }} 的系统资源、Docker 与 Compose。</p>
       </div>
       <el-button :loading="checkingEnv" :disabled="busy" @click="emit('recheck')"> 重新检测 </el-button>
     </div>
@@ -46,7 +46,7 @@
             <strong>安装 Docker 与 Compose</strong>
             <p class="field-hint">
               选择离线包版本后点「一键安装」；已下载的版本断网也能安装，未下载的版本会先联网下载。
-              <el-button link type="primary" @click="emit('go-packages')">打开离线包下载</el-button>
+              <el-button link type="primary" @click="emit('go-packages')">打开 Docker 环境离线包</el-button>
             </p>
           </div>
           <div class="action-row">
@@ -92,18 +92,6 @@
           </li>
         </ul>
       </div>
-      <el-table :data="envData.ports || []" size="small" empty-text="暂无需检查的端口">
-        <el-table-column prop="port" label="端口" width="90" />
-        <el-table-column prop="protocol" label="协议" width="80" />
-        <el-table-column prop="service" label="服务" min-width="170" />
-        <el-table-column label="状态" width="110">
-          <template #default="{ row }">
-            <el-tag :type="row.available ? 'success' : 'warning'" size="small">
-              {{ row.available ? '空闲' : '占用中' }}
-            </el-tag>
-          </template>
-        </el-table-column>
-      </el-table>
     </template>
     <div class="step-footer">
       <el-button :disabled="busy" @click="emit('previous')"> 上一步 </el-button>

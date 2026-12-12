@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { remoteHost, sshCredential, useDesktopBackend } from './support/desktop.js';
 
 const project = {
-  id: 'project-image-remote',
+  id: 'project-image-upload',
   name: '测试项目',
   hostId: remoteHost.id,
   installDir: '/opt/demo',
@@ -26,111 +26,86 @@ const offlinePackages = [
   }
 ];
 
-const remoteImageBundle = {
-  exists: true,
-  images_dir: '/opt/demo/bundle/images',
-  total_bytes: 2048,
-  free_kb: 10_485_760,
-  docker_running: true,
-  issues: ['目标机镜像包与本机离线包不一致'],
-  expectations: [
-    { file_name: 'web-1.2.0.tar', image_ref: 'demo/web:1.2.0' },
-    { file_name: 'api-1.2.0.tar', image_ref: 'demo/api:1.2.0' }
-  ],
-  files: [
-    { name: 'web-1.2.0.tar', size_bytes: 2048, modified_ms: 1_760_000_000_000, image_ref: 'demo/web:1.2.0' }
-  ],
-  docker_images: ['demo/web:1.2.0']
+const openPackagesTab = async (page) => {
+  await page.goto('/');
+  await page.locator('.nav-menu .nav-item', { hasText: '镜像与离线包' }).click();
+  await page.getByRole('tab', { name: '离线包列表' }).click();
 };
 
-test('远程分发页展示离线包来源、目标机镜像包状态与操作入口', async ({ page }) => {
+const packagesPanel = (page) =>
+  page.locator('.image-card', { has: page.getByRole('heading', { name: '离线镜像包' }) });
+
+test('离线包列表可上传到目标主机并导入，成功后删除目标机 tar', async ({ page }) => {
   const problems = [];
   page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
 
   await useDesktopBackend(page, {
     hosts: [remoteHost],
+    credentials: [sshCredential],
     projects: [project],
     activeProjectId: project.id,
     offlineDir,
-    offlinePackages,
-    remoteImageBundle
+    offlinePackages
   });
 
-  await page.goto('/');
-  await page.locator('.nav-menu .nav-item', { hasText: '镜像与离线包' }).click();
-  await page.getByRole('tab', { name: '远程分发' }).click();
+  await openPackagesTab(page);
 
-  const source = page.locator('.remote-card', { has: page.getByRole('heading', { name: '离线包来源' }) });
-  await expect(source).toContainText(offlineDir);
-  await expect(source).toContainText('2 个离线包');
+  await expect(page.getByRole('tab', { name: '远程分发' })).toHaveCount(0);
 
-  const bundle = page.locator('.remote-card', { has: page.getByRole('heading', { name: '分发目标' }) });
-  await expect(bundle.locator('.dir-input-row input')).toHaveValue('/opt/demo/bundle');
-  await expect(bundle).toContainText('Docker 已运行');
-  await expect(bundle).toContainText('/opt/demo/bundle/images');
-  await expect(bundle.locator('.issue-chip')).toHaveText('目标机镜像包与本机离线包不一致');
+  const panel = packagesPanel(page);
+  const uploadButton = panel.getByRole('button', { name: '上传并导入' });
+  await expect(uploadButton).toBeVisible();
+  await expect(uploadButton).toBeDisabled();
 
-  const rows = bundle.locator('.image-table .el-table__row');
-  await expect(rows).toHaveCount(2);
-  await expect(rows.first()).toContainText('web-1.2.0.tar');
-  await expect(rows.first()).toContainText('已导入');
-  await expect(rows.nth(1)).toContainText('api-1.2.0.tar');
-  await expect(rows.nth(1)).toContainText('缺失');
+  const rows = panel.locator('.el-table__row');
+  await rows.first().locator('.el-checkbox').click();
+  await rows.nth(1).locator('.el-checkbox').click();
+  await expect(panel.locator('.selection-hint')).toHaveText('已选择 2 个离线包');
+  await expect(uploadButton).toBeEnabled();
 
-  // 标签页高度必须包含全部内容，否则后续进度卡片会盖在标签页内容上。
-  const overflow = await page.evaluate(() => {
-    const tabs = document.querySelector('.image-tabs').getBoundingClientRect();
-    const content = document.querySelector('.el-tabs__content').getBoundingClientRect();
-    return Math.round(content.bottom - tabs.bottom);
+  await uploadButton.click();
+
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('web-1.2.0.tar');
+  await expect(dialog).toContainText('api-1.2.0.tar');
+  await expect(dialog.locator('.el-form-item', { hasText: '目标主机' })).toContainText(
+    '测试服务器 · 192.0.2.10'
+  );
+  await expect(
+    dialog.locator('.el-form-item', { hasText: '目标目录' }).locator('input')
+  ).toHaveValue('/opt/demo/bundle');
+
+  await dialog.getByRole('button', { name: '上传并导入' }).click();
+
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('.result-card')).toContainText('已导入 2 个离线包并删除目标机 tar');
+  await expect(page.locator('.result-card')).toContainText('已删除目标机镜像包');
+
+  const calls = await page.evaluate(() => window.__deployTestCalls);
+  const upload = calls.find((call) => call.command === 'upload_remote_image_bundle');
+  expect(upload.args).toMatchObject({
+    host: '192.0.2.10',
+    port: 2222,
+    user: 'deploy',
+    keyPath: sshCredential.privateKeyPath,
+    localDir: offlineDir,
+    remoteBundleDir: '/opt/demo/bundle',
+    files: ['web-1.2.0.tar', 'api-1.2.0.tar'],
+    overwrite: true
   });
-  expect(overflow).toBeLessThanOrEqual(1);
 
-  const actions = page.locator('.remote-card', { has: page.getByRole('heading', { name: '操作' }) });
-  await expect(actions.getByRole('button', { name: '上传缺失离线包' })).toBeEnabled();
-  await expect(actions.getByRole('button', { name: '仅导入未加载镜像' })).toBeEnabled();
-  await expect(actions.getByRole('button', { name: '删除选中镜像包' })).toBeDisabled();
+  const imports = calls.filter((call) => call.command === 'import_remote_image_bundle');
+  expect(imports.map((call) => call.args.files[0])).toEqual(['web-1.2.0.tar', 'api-1.2.0.tar']);
+
+  const removals = calls.filter((call) => call.command === 'remove_remote_image_files');
+  expect(removals.map((call) => call.args.files[0])).toEqual(['web-1.2.0.tar', 'api-1.2.0.tar']);
+  expect(removals.every((call) => call.args.remoteBundleDir === '/opt/demo/bundle')).toBe(true);
 
   expect(problems).toEqual([]);
 });
 
-test('目标机镜像目录未就绪时给出可操作提示', async ({ page }) => {
-  const problems = [];
-  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
-
-  await useDesktopBackend(page, {
-    hosts: [remoteHost],
-    projects: [project],
-    activeProjectId: project.id,
-    offlineDir,
-    offlinePackages,
-    remoteImageBundle: {
-      ...remoteImageBundle,
-      exists: false,
-      files: [],
-      total_bytes: 0,
-      issues: []
-    }
-  });
-
-  await page.goto('/');
-  await page.locator('.nav-menu .nav-item', { hasText: '镜像与离线包' }).click();
-  await page.getByRole('tab', { name: '远程分发' }).click();
-
-  const bundle = page.locator('.remote-card', { has: page.getByRole('heading', { name: '分发目标' }) });
-  await expect(bundle.locator('.card-title-bar .hint')).toHaveText('镜像目录未就绪');
-  const rows = bundle.locator('.image-table .el-table__row');
-  await expect(rows).toHaveCount(2);
-  await expect(rows.first()).toContainText('缺失');
-
-  const actions = page.locator('.remote-card', { has: page.getByRole('heading', { name: '操作' }) });
-  await expect(actions.getByRole('button', { name: '仅导入未加载镜像' })).toBeDisabled();
-
-  expect(problems).toEqual([]);
-});
-
-test('分发主机可在页面中切换，检测与上传使用所选主机', async ({ page }) => {
-  const problems = [];
-  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
+test('上传并导入弹窗可切换目标主机', async ({ page }) => {
   const standbyHost = {
     ...remoteHost,
     id: 'host-standby',
@@ -145,34 +120,45 @@ test('分发主机可在页面中切换，检测与上传使用所选主机', as
     projects: [project],
     activeProjectId: project.id,
     offlineDir,
-    offlinePackages,
-    remoteImageBundle
+    offlinePackages
   });
 
-  await page.goto('/');
-  await page.locator('.nav-menu .nav-item', { hasText: '镜像与离线包' }).click();
+  await openPackagesTab(page);
+  const panel = packagesPanel(page);
+  await panel.locator('.el-table__row').first().locator('.el-checkbox').click();
+  await panel.getByRole('button', { name: '上传并导入' }).click();
 
-  await page.getByRole('tab', { name: '远程分发' }).click();
-
-  const bundle = page.locator('.remote-card', { has: page.getByRole('heading', { name: '分发目标' }) });
-  const select = bundle.locator('.el-form-item', { hasText: '分发主机' }).locator('.el-select');
-  await expect(select).toContainText('测试服务器 · 192.0.2.10');
-
-  await select.click();
+  const dialog = page.getByRole('dialog');
+  const hostSelect = dialog.locator('.el-form-item', { hasText: '目标主机' }).locator('.el-select');
+  await expect(hostSelect).toContainText('测试服务器 · 192.0.2.10');
+  await hostSelect.click();
   await page.getByRole('option', { name: '备用服务器 · 192.0.2.20' }).click();
+  await expect(hostSelect).toContainText('备用服务器 · 192.0.2.20');
 
-  await expect(select).toContainText('备用服务器 · 192.0.2.20');
+  await dialog.getByRole('button', { name: '上传并导入' }).click();
+  await expect(dialog).toBeHidden();
 
-  const inspections = await page.evaluate(() =>
-    window.__deployTestCalls
-      .filter((call) => call.command === 'inspect_remote_image_bundle')
-      .map((call) => call.args)
+  const upload = await page.evaluate(() =>
+    window.__deployTestCalls.find((call) => call.command === 'upload_remote_image_bundle')
   );
-  expect(inspections.at(-1)).toMatchObject({
+  expect(upload.args).toMatchObject({
     host: '192.0.2.20',
     port: 22,
-    user: 'deploy',
-    keyPath: sshCredential.privateKeyPath
+    user: 'deploy'
   });
-  expect(problems).toEqual([]);
+});
+
+test('未配置远程主机时不能上传并导入', async ({ page }) => {
+  await useDesktopBackend(page, {
+    projects: [project],
+    activeProjectId: project.id,
+    offlineDir,
+    offlinePackages
+  });
+
+  await openPackagesTab(page);
+  const panel = packagesPanel(page);
+  await panel.locator('.el-table__row').first().locator('.el-checkbox').click();
+
+  await expect(panel.getByRole('button', { name: '上传并导入' })).toBeDisabled();
 });

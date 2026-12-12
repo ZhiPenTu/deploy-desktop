@@ -2,13 +2,14 @@
   <div class="page-view">
     <div class="page-header">
       <div>
-        <h2 class="page-title">离线包下载</h2>
+        <h2 class="page-title">Docker 环境离线包</h2>
         <p class="page-subtitle">
-          提前下载 Docker 安装包。Linux 一体包可直接用于主机「一键安装」，Windows 与 macOS 安装包仅供下载。
+          提前下载 Docker 安装包。Linux 一体包可直接用于主机「一键安装」。默认只显示最新版本。
         </p>
       </div>
       <div class="header-actions">
-        <el-button :loading="loadingBundles" @click="loadAll">重新获取</el-button>
+        <el-checkbox v-model="latestOnly">仅显示最新版本</el-checkbox>
+        <el-button :loading="loadingBundles" @click="loadBundles">重新获取</el-button>
       </div>
     </div>
 
@@ -32,9 +33,26 @@
     <div class="section-card card-surface">
       <div class="card-title-bar">
         <h3>Linux 一体安装包</h3>
-        <span class="hint">包含 Docker Engine 与 Compose，可在主机状态或部署向导中一键安装</span>
+        <div class="section-actions">
+          <span class="hint">{{ bundleHint }}</span>
+          <el-button
+            v-if="bundleDir && hasDownloadedBundles"
+            link
+            type="primary"
+            @click="openDownloadDir(bundleDir)"
+          >
+            打开文件位置
+          </el-button>
+        </div>
       </div>
-      <el-table v-loading="loadingBundles" :data="bundles" size="small" empty-text="暂无可用版本">
+      <el-table
+        v-loading="loadingBundles"
+        :data="bundlesToShow"
+        size="small"
+        :row-key="bundleRowKey"
+        max-height="420"
+        empty-text="暂无可用版本"
+      >
         <el-table-column prop="label" label="架构" width="170" />
         <el-table-column prop="version" label="Docker 版本" width="130" />
         <el-table-column label="Compose" width="120">
@@ -65,93 +83,94 @@
           </template>
         </el-table-column>
       </el-table>
-      <p v-if="bundleProgress" class="hint">{{ bundleProgress }}</p>
-    </div>
-
-    <div class="section-card card-surface">
-      <div class="card-title-bar">
-        <h3>Docker Desktop（Windows / macOS）</h3>
-        <span class="hint">保存到默认下载目录，不需要选择保存位置</span>
+      <div v-if="bundleProgress" class="download-status">
+        <el-progress
+          :percentage="bundlePercent"
+          :status="bundleStatus"
+          :stroke-width="6"
+        />
+        <p class="hint">{{ bundleProgress }}</p>
       </div>
-      <el-alert
-        v-if="desktopError"
-        :title="desktopError"
-        type="warning"
-        :closable="false"
-        show-icon
-      />
-      <template v-else>
-        <el-table
-          v-loading="loadingDesktop"
-          :data="desktopPackages"
-          size="small"
-          empty-text="暂无可用版本"
-        >
-          <el-table-column label="平台" width="150">
-            <template #default="{ row }">{{ platformLabel(row.platform) }}</template>
-          </el-table-column>
-          <el-table-column prop="version" label="版本" width="130" />
-          <el-table-column label="架构" width="110">
-            <template #default="{ row }">{{ row.arch }}</template>
-          </el-table-column>
-          <el-table-column prop="fileName" label="文件名" min-width="220" />
-          <el-table-column label="状态" width="100">
-            <template #default="{ row }">
-              <el-tag size="small" :type="row.downloaded ? 'success' : 'info'" effect="plain">
-                {{ row.downloaded ? '已下载' : '可下载' }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="130">
-            <template #default="{ row }">
-              <el-button
-                size="small"
-                :loading="downloadingKey === desktopKeyOf(row)"
-                @click="downloadDesktop(row)"
-              >
-                {{ row.downloaded ? '重新下载' : '下载' }}
-              </el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-        <p v-if="desktopProgress" class="hint">{{ desktopProgress }}</p>
-      </template>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, onBeforeUnmount } from 'vue';
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue';
 import { ElMessage } from 'element-plus';
 import {
-  downloadDockerOfflinePackage,
   listDockerBundleArchitectures,
-  listDockerOfflinePackages,
+  openLocalDirectory,
   predownloadDockerBundle
 } from '../../../api/tauri.js';
 import { errorText } from '../../../shared/errors.js';
 import { formatSize } from '../../../shared/format.js';
 
-const PLATFORM_LABELS = { windows: 'Windows', macos: 'macOS', linux: 'Linux' };
-
 const bundles = ref([]);
 const bundleWarnings = ref([]);
 const bundleError = ref('');
 const loadingBundles = ref(false);
+const bundleDir = ref('');
 const bundleProgress = ref('');
+const bundlePercent = ref(0);
+const bundleStatus = ref('');
 const downloadingKey = ref('');
 
-const desktopPackages = ref([]);
-const desktopError = ref('');
-const desktopDir = ref('');
-const loadingDesktop = ref(false);
-const desktopProgress = ref('');
+const latestOnly = ref(true);
 
 let disposed = false;
 
 const bundleKeyOf = (row) => `${row.arch}@${row.version}`;
-const desktopKeyOf = (row) => `${row.platform}@${row.arch}@${row.version}@${row.build || ''}`;
-const platformLabel = (platform) => PLATFORM_LABELS[platform] || platform;
+const bundleRowKey = (row) => bundleKeyOf(row);
+const downloadPercent = (event) => {
+  const total = Number(event?.total) || 0;
+  const downloaded = Number(event?.downloaded) || 0;
+  if (total <= 0) return 0;
+  return Math.min(100, Math.max(0, Math.round((downloaded / total) * 100)));
+};
+const versionCompare = (left, right) =>
+  String(right.version || '').localeCompare(String(left.version || ''), undefined, {
+    numeric: true,
+    sensitivity: 'base'
+  });
+const sortedBundles = computed(() =>
+  [...bundles.value].sort(
+    (left, right) =>
+      String(left.label || '').localeCompare(String(right.label || '')) ||
+      versionCompare(left, right)
+  )
+);
+const hasDownloadedBundles = computed(() => bundles.value.some((row) => row.downloaded));
+const latestByGroup = (rows, keyOf) => {
+  const seen = new Set();
+  return rows.filter((row) => {
+    const key = keyOf(row);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+};
+const bundlesToShow = computed(() =>
+  latestOnly.value
+    ? latestByGroup(sortedBundles.value, (row) => row.label)
+    : sortedBundles.value
+);
+const bundleHint = computed(() =>
+  loadingBundles.value
+    ? '正在读取版本'
+    : latestOnly.value
+      ? `每个架构显示最新版本 · 共 ${bundles.value.length} 个版本`
+      : `${bundles.value.length} 个版本 · 包含 Docker Engine 与 Compose`
+);
+
+async function openDownloadDir(dir) {
+  if (!dir) return;
+  try {
+    await openLocalDirectory(dir);
+  } catch (error) {
+    ElMessage.error(errorText(error, '无法打开下载目录，请确认目录已创建。'));
+  }
+}
 
 async function loadBundles() {
   loadingBundles.value = true;
@@ -160,6 +179,7 @@ async function loadBundles() {
     const response = await listDockerBundleArchitectures(true);
     if (disposed) return;
     bundles.value = response?.architectures || [];
+    bundleDir.value = response?.downloadDir || '';
     bundleWarnings.value = response?.warnings || [];
   } catch (error) {
     if (disposed) return;
@@ -171,89 +191,42 @@ async function loadBundles() {
   }
 }
 
-async function loadDesktop() {
-  loadingDesktop.value = true;
-  desktopError.value = '';
-  try {
-    const response = await listDockerOfflinePackages();
-    if (disposed) return;
-    desktopDir.value = response?.downloadDir || '';
-    desktopPackages.value = (response?.packages || []).filter(
-      (item) => item.platform === 'windows' || item.platform === 'macos'
-    );
-    const warnings = response?.warnings || [];
-    if (warnings.length) desktopError.value = warnings.join('；');
-  } catch (error) {
-    if (disposed) return;
-    desktopPackages.value = [];
-    desktopError.value = errorText(error);
-  } finally {
-    loadingDesktop.value = false;
-  }
-}
-
-function loadAll() {
-  void loadBundles();
-  void loadDesktop();
-}
-
 async function downloadBundle(row) {
   const key = bundleKeyOf(row);
   if (downloadingKey.value) return;
   downloadingKey.value = key;
   bundleProgress.value = `正在下载 ${row.label} Docker ${row.version}`;
+  bundlePercent.value = 0;
+  bundleStatus.value = '';
   try {
     const response = await predownloadDockerBundle(
       { arch: row.arch, engineVersion: row.version },
       (event) => {
-        bundleProgress.value = event?.message || bundleProgress.value;
+        const detail = event?.message || '';
+        bundleProgress.value = detail
+          ? `${row.label} Docker ${row.version} · ${detail}`
+          : bundleProgress.value;
+        bundlePercent.value = downloadPercent(event);
       }
     );
     row.downloaded = true;
     row.sizeBytes = response?.sizeBytes || row.sizeBytes;
+    if (response?.path) row.path = response.path;
+    bundlePercent.value = 100;
+    bundleStatus.value = 'success';
     bundleProgress.value = `${row.label} Docker ${row.version} 已下载`;
     ElMessage.success('离线包已下载');
   } catch (error) {
-    bundleProgress.value = '';
+    bundlePercent.value = 0;
+    bundleStatus.value = 'exception';
+    bundleProgress.value = errorText(error);
     ElMessage.error(errorText(error));
   } finally {
     downloadingKey.value = '';
   }
 }
 
-async function downloadDesktop(row) {
-  const key = desktopKeyOf(row);
-  if (downloadingKey.value) return;
-  if (!desktopDir.value) {
-    ElMessage.error('未获取到默认下载目录，请重新获取');
-    return;
-  }
-  downloadingKey.value = key;
-  desktopProgress.value = `正在下载 ${row.fileName}`;
-  try {
-    await downloadDesktopPackage(row);
-    desktopProgress.value = `${row.fileName} 已下载`;
-    ElMessage.success('安装包已下载');
-  } catch (error) {
-    desktopProgress.value = '';
-    ElMessage.error(errorText(error));
-  } finally {
-    downloadingKey.value = '';
-  }
-}
-
-async function downloadDesktopPackage(row) {
-  const savePath = `${desktopDir.value.replace(/\/+$/, '')}/${row.fileName}`;
-  await downloadDockerOfflinePackage(row, savePath, (event) => {
-    const total = Number(event?.total) || 0;
-    const downloaded = Number(event?.downloaded) || 0;
-    if (total > 0) {
-      desktopProgress.value = `正在下载 ${row.fileName} ${Math.round((downloaded / total) * 100)}%`;
-    }
-  });
-}
-
-onMounted(loadAll);
+onMounted(loadBundles);
 onBeforeUnmount(() => {
   disposed = true;
 });
@@ -270,6 +243,17 @@ onBeforeUnmount(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
+}
+.page-header > div:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.header-actions {
+  flex: none;
+  flex-wrap: nowrap;
+}
+.header-actions :deep(.el-checkbox) {
+  margin-right: 4px;
 }
 .page-title {
   font-size: 18px;
@@ -296,6 +280,26 @@ onBeforeUnmount(() => {
   font-size: 14px;
   font-weight: 650;
   color: var(--text-main);
+}
+.section-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.section-actions .hint {
+  margin: 0;
+}
+.download-status {
+  margin-top: 12px;
+  padding: 12px 14px;
+  background: var(--panel-subtle);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+}
+.download-status .hint {
+  margin: 8px 0 0;
 }
 .hint {
   margin: 8px 0 0;

@@ -37,6 +37,7 @@ export {
 } from './commands/connections.js';
 
 export {
+  openSshTerminal,
   installOfflineDockerEngine,
   installRemoteDockerEngine,
   installDockerEngineAuto,

@@ -70,6 +70,12 @@
           <code class="muted-code">{{ formatImageId(row.id) }}</code>
         </template>
       </el-table-column>
+      <el-table-column label="架构" min-width="110">
+        <template #default="{ row }">
+          <span v-if="row.architecture" class="meta-text">{{ row.architecture }}</span>
+          <span v-else class="muted-text">-</span>
+        </template>
+      </el-table-column>
       <el-table-column label="大小" min-width="100">
         <template #default="{ row }">
           <span class="meta-text">{{ row.sizeText || formatSize(row.sizeBytes) }}</span>

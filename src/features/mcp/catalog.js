@@ -26,7 +26,7 @@ export const mcpCategories = [
       { id: 'deploy_host_remove', title: '删除主机配置', description: '删除 MCP 保存的主机连接配置，目标机不受影响。', access: 'write', confirmation: '需确认' },
       { id: 'deploy_ssh_test', title: '测试 SSH 连接', description: '验证目标机的密钥登录并查看连接耗时。', access: 'read' },
       { id: 'deploy_ssh_setup_key', title: '配置 SSH 密钥', description: '生成登录密钥并下发公钥，必要时提供公钥供手动安装。', access: 'write' },
-      { id: 'deploy_env_check', title: '检查主机环境', description: '检查本机或远程主机的资源、Docker、Compose 与端口占用。', access: 'read' }
+      { id: 'deploy_env_check', title: '检查主机环境', description: '检查本机或远程主机的资源、Docker 与 Compose 状态。', access: 'read' }
     ]
   },
   {

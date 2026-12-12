@@ -40,24 +40,19 @@
           :loading="loadingPackages"
           :error="packagesError"
           :selected-count="selectedPackages.length"
+          :hosts="remoteHosts"
           :busy="busyLocal"
           :importing="importingPackages"
+          :uploading="uploadingPackages"
           :deleting="deletingPackages"
           :configured-dir="offlineDir"
           @refresh="loadPackages"
           @import-selected="handleImportPackages"
+          @upload-import="openUploadImport"
           @delete-selected="handleDeletePackages"
           @edit-directory="goSettings"
           @go-images="activeTab = 'images'"
           @selection-change="handlePackageSelection"
-        />
-      </el-tab-pane>
-
-      <el-tab-pane v-if="remoteHosts.length" label="远程分发" name="remote">
-        <RemoteImageDistribution
-          :hosts="remoteHosts"
-          :initial-host-id="projectHostId"
-          :connection="connection"
         />
       </el-tab-pane>
     </el-tabs>
@@ -71,7 +66,7 @@
       <div class="progress-list">
         <div
           v-for="(item, index) in progress.slice(-6)"
-          :key="`${item.reference}-${index}`"
+          :key="`${item.reference || item.file_name}-${index}`"
           class="progress-row"
         >
           <span class="progress-percent">{{ item.percent }}%</span>
@@ -96,6 +91,16 @@
       @submit="runPull"
       @go-settings="goSourceSettings"
     />
+
+    <UploadImportDialog
+      v-model:visible="uploadDialogVisible"
+      :files="selectedPackages"
+      :hosts="remoteHosts"
+      :initial-host-id="projectHostId"
+      :deploy-dir="connection.deployDir"
+      :busy="uploadingPackages"
+      @submit="handleUploadImport"
+    />
   </div>
 </template>
 
@@ -107,22 +112,26 @@ import { Refresh } from '@element-plus/icons-vue';
 import ImageListPanel from '../components/ImageListPanel.vue';
 import OfflinePackagesPanel from '../components/OfflinePackagesPanel.vue';
 import PullImageDialog from '../components/PullImageDialog.vue';
-import RemoteImageDistribution from '../components/RemoteImageDistribution.vue';
+import UploadImportDialog from '../components/UploadImportDialog.vue';
 import {
   exportLocalDockerImages,
   getImageLibrarySettings,
   importOfflinePackages,
+  importRemoteImageBundle,
   listLocalDockerImages,
   listRegistrySources,
   onImageLibraryProgress,
+  onImageManagerProgress,
   pullLocalDockerImage,
   removeLocalDockerImages,
   removeOfflinePackages,
-  scanOfflinePackages
+  removeRemoteImageFiles,
+  scanOfflinePackages,
+  uploadRemoteImageBundle
 } from '../../../api/tauri.js';
 import { errorText } from '../../../shared/errors.js';
 import { formatImageId } from '../../../shared/format.js';
-import { connectionInventory } from '../../connections/state.js';
+import { connectionInventory, connectionValuesForHost } from '../../connections/state.js';
 
 const props = defineProps({
   connection: {
@@ -153,6 +162,7 @@ const exporting = ref(false);
 const deletingImages = ref(false);
 const deletingPackages = ref(false);
 const importingPackages = ref(false);
+const uploadingPackages = ref(false);
 const pulling = ref(false);
 const imageSelection = ref([]);
 const packageSelection = ref([]);
@@ -160,6 +170,7 @@ const progress = ref([]);
 const resultLog = ref('');
 const resultTitle = ref('');
 const pullDialogVisible = ref(false);
+const uploadDialogVisible = ref(false);
 const imageListRef = ref(null);
 const packageListRef = ref(null);
 const registrySources = ref([]);
@@ -168,6 +179,15 @@ function goSourceSettings() {
   pullDialogVisible.value = false;
   emit('go-settings', 'images');
 }
+
+let progressWarningShown = false;
+const warnProgressUnavailable = () => {
+  if (progressWarningShown) {
+    return;
+  }
+  progressWarningShown = true;
+  ElMessage.warning('进度暂不可用，请等待执行结果。');
+};
 
 const refreshing = computed(
   () => loadingImages.value || loadingPackages.value || loadingSettings.value
@@ -178,6 +198,7 @@ const busyLocal = computed(
     deletingImages.value ||
     deletingPackages.value ||
     importingPackages.value ||
+    uploadingPackages.value ||
     pulling.value
 );
 const selectedImages = computed(() => imageSelection.value);
@@ -193,7 +214,8 @@ const progressMessage = computed(() => {
     return '';
   }
   const last = progress.value[progress.value.length - 1];
-  return `${last.current} / ${last.total} · ${last.reference}`;
+  const label = last.reference || last.file_name || '';
+  return `${last.current} / ${last.total} · ${label}`;
 });
 
 const imageLabel = (image) =>
@@ -471,13 +493,116 @@ const handleImportPackages = async () => {
   }
 };
 
+const openUploadImport = () => {
+  if (!selectedPackages.value.length) {
+    return;
+  }
+  uploadDialogVisible.value = true;
+};
+
+const handleUploadImport = async ({ hostId, bundleDir }) => {
+  const files = selectedPackages.value.map((file) => file.name);
+  if (!files.length) {
+    return;
+  }
+  const localDir = offlineScan.value?.offlineDir || offlineDir.value;
+  if (!localDir) {
+    ElMessage.warning('未读取到离线包目录，请先刷新离线包');
+    return;
+  }
+  const target = { ...props.connection, ...connectionValuesForHost(hostId) };
+  if (!target.remoteHost) {
+    ElMessage.warning('请选择远程主机');
+    return;
+  }
+
+  uploadingPackages.value = true;
+  uploadDialogVisible.value = false;
+  progress.value = [];
+  resultLog.value = '';
+  resultTitle.value = '';
+  const lines = [];
+  const imported = [];
+  const failed = [];
+  const cleanupFailed = [];
+  try {
+    const uploaded = await uploadRemoteImageBundle(
+      target.remoteHost,
+      target.remotePort,
+      target.remoteUser,
+      target.remoteKey || null,
+      localDir,
+      bundleDir,
+      files,
+      true
+    );
+    lines.push(...uploaded);
+
+    for (const name of files) {
+      try {
+        const loaded = await importRemoteImageBundle(
+          target.remoteHost,
+          target.remotePort,
+          target.remoteUser,
+          target.remoteKey || null,
+          bundleDir,
+          [name]
+        );
+        lines.push(...loaded);
+        imported.push(name);
+      } catch (error) {
+        failed.push(name);
+        lines.push(`[失败] ${name}：${errorText(error)}`);
+        continue;
+      }
+      try {
+        const message = await removeRemoteImageFiles(
+          target.remoteHost,
+          target.remotePort,
+          target.remoteUser,
+          target.remoteKey || null,
+          bundleDir,
+          [name]
+        );
+        lines.push(message);
+      } catch (error) {
+        cleanupFailed.push(name);
+        lines.push(`[清理失败] ${name}：${errorText(error)}`);
+      }
+    }
+
+    resultLog.value = lines.join('\n');
+    if (failed.length) {
+      resultTitle.value = `导入完成：成功 ${imported.length} 个，失败 ${failed.length} 个`;
+      ElMessage.warning(`有 ${failed.length} 个离线包未能导入，请查看执行结果`);
+    } else if (cleanupFailed.length) {
+      resultTitle.value = `导入完成：成功 ${imported.length} 个，${cleanupFailed.length} 个 tar 未删除`;
+      ElMessage.warning('镜像已导入，但有 tar 文件未能从目标机删除');
+    } else {
+      resultTitle.value = `已导入 ${imported.length} 个离线包并删除目标机 tar`;
+      ElMessage.success(`已导入 ${imported.length} 个离线包`);
+    }
+  } catch (error) {
+    resultLog.value = [...lines, errorText(error)].join('\n');
+    resultTitle.value = '上传并导入失败';
+    ElMessage.error('上传并导入失败');
+  } finally {
+    uploadingPackages.value = false;
+    await loadPackages();
+  }
+};
+
 const goSettings = () => {
   emit('go-settings', 'images');
 };
 
 useDesktopProgress(onImageLibraryProgress, (payload) => {
   progress.value.push(payload);
-}, () => ElMessage.warning('进度暂不可用，请等待执行结果。'));
+}, warnProgressUnavailable);
+
+useDesktopProgress(onImageManagerProgress, (payload) => {
+  progress.value.push(payload);
+}, warnProgressUnavailable);
 
 onMounted(async () => {
   await refreshAll();

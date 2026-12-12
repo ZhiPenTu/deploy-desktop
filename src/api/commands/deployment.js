@@ -1,5 +1,9 @@
 import { invokeRead, invokeDesktop, invokeWithProgress, listenProgress } from '../desktop.js';
 
+export async function openSshTerminal(host, port, user, keyPath) {
+  return await invokeDesktop("open_ssh_terminal", { host, port, user, keyPath });
+}
+
 export async function installOfflineDockerEngine(bundleDir) {
   return await invokeDesktop("install_offline_docker_engine", { bundleDir });
 }

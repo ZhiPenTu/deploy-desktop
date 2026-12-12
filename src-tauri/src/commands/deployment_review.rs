@@ -53,6 +53,19 @@ pub struct DeploymentImageReview {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeploymentPortReview {
+    pub port: u16,
+    pub protocol: String,
+    pub service: String,
+    pub available: bool,
+    pub owned: bool,
+    /// free / owned / docker / busy / unknown.
+    pub status: String,
+    pub occupant: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeploymentArtifactReview {
     pub key: String,
     pub label: String,
@@ -89,6 +102,7 @@ pub struct DeploymentReview {
     pub compose_changed: bool,
     pub services: Vec<DeploymentServiceReview>,
     pub images: Vec<DeploymentImageReview>,
+    pub ports: Vec<DeploymentPortReview>,
     pub target_platform: String,
     pub artifacts: Vec<DeploymentArtifactReview>,
     pub artifact_issues: Vec<String>,
@@ -171,6 +185,11 @@ fn review_blocking(
         return Err("请填写有效的目标部署目录".to_string());
     }
     let images = unique_images(&services);
+    let ports = published_ports(&services);
+    let project_name_for_ports = serde_yaml::from_str::<serde_yaml::Value>(&desired)
+        .ok()
+        .and_then(|doc| doc.get("name").and_then(serde_yaml::Value::as_str).map(str::to_string))
+        .unwrap_or_default();
     let remote = host
         .as_deref()
         .map(str::trim)
@@ -190,7 +209,7 @@ fn review_blocking(
             port.unwrap_or(22),
             user,
             key.as_deref(),
-            &target_script_with_bindings(install, &images, &artifacts, &bindings),
+            &target_script_with_bindings_and_ports(install, &images, &artifacts, &bindings, &ports, &project_name_for_ports),
         )
         .map_err(|_| "无法连接目标主机，请检查主机连接和 SSH 凭证后重试".to_string())?;
         if !output.status.success() {
@@ -205,7 +224,7 @@ fn review_blocking(
         target
     } else {
         bindings = local_bindings(Path::new(install))?;
-        inspect_local_target(Path::new(install), &images, &artifacts, &bindings)?
+        inspect_local_target(Path::new(install), &images, &artifacts, &bindings, &ports)?
     };
     let mut review = compare_with_artifacts(
         &compose_path,
@@ -284,6 +303,61 @@ fn unique_images(services: &[ComposeServiceView]) -> Vec<String> {
         }
     }
     images
+}
+
+#[derive(Debug, Clone)]
+struct PortProbe {
+    port: u16,
+    protocol: String,
+    service: String,
+}
+
+fn published_ports(services: &[ComposeServiceView]) -> Vec<PortProbe> {
+    let mut result: Vec<PortProbe> = Vec::new();
+    for service in services {
+        for raw in &service.ports {
+            let value = raw.trim().trim_matches('"').trim_matches('\'');
+            if value.is_empty() {
+                continue;
+            }
+            let (mapping, protocol) = match value.rsplit_once('/') {
+                Some((mapping, protocol)) => {
+                    let protocol = protocol.trim().to_ascii_lowercase();
+                    if protocol != "tcp" && protocol != "udp" {
+                        continue;
+                    }
+                    (mapping.trim(), protocol)
+                }
+                None => (value, "tcp".to_string()),
+            };
+            let Some(host) = mapping.rsplit(':').nth(1) else {
+                continue;
+            };
+            let host = host.trim();
+            if host.is_empty() || host.contains('-') {
+                continue;
+            }
+            let Ok(port) = host.parse::<u16>() else {
+                continue;
+            };
+            if port == 0 {
+                continue;
+            }
+            if result
+                .iter()
+                .any(|item| item.port == port && item.protocol == protocol)
+            {
+                continue;
+            }
+            result.push(PortProbe {
+                port,
+                protocol,
+                service: service.name.clone(),
+            });
+        }
+    }
+    result.sort_by_key(|item| (item.port, item.protocol.clone()));
+    result
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +464,7 @@ fn inspect_local_target(
     images: &[String],
     artifacts: &[ArtifactProbe],
     bindings: &[DeploymentImageBinding],
+    ports: &[PortProbe],
 ) -> Result<TargetSnapshot, String> {
     check_local_endpoint()?;
     let mut target = local_compose_snapshot(install)?;
@@ -445,6 +520,39 @@ fn inspect_local_target(
             }
         }
         target.containers_checked = true;
+    }
+    let compose_working_dir = if target.compose_file.is_empty() {
+        install.to_string_lossy().to_string()
+    } else {
+        Path::new(&target.compose_file)
+            .parent()
+            .unwrap_or(install)
+            .to_string_lossy()
+            .to_string()
+    };
+    for (index, probe) in ports.iter().enumerate() {
+        let protocol = probe.protocol.to_ascii_uppercase();
+        let (available, occupant) = super::env::check_port_availability(probe.port, &protocol);
+        let occupant = occupant.unwrap_or_default();
+        let container_owned = occupant
+            .strip_prefix("容器 ")
+            .map(|name| {
+                target.containers.iter().any(|container| {
+                    container.name == name
+                        && same_directory(&container.working_dir, &compose_working_dir)
+                })
+            })
+            .unwrap_or(false);
+        let (status, occupant) = if available {
+            ("free".to_string(), String::new())
+        } else if container_owned {
+            ("owned".to_string(), occupant)
+        } else if occupant.starts_with("容器 ") {
+            ("docker".to_string(), occupant)
+        } else {
+            ("busy".to_string(), occupant)
+        };
+        target.port_states.insert(index, PortSnapshot { status, occupant });
     }
     for (index, reference) in images.iter().enumerate() {
         let snapshot = if !target.docker_running || !valid_image_reference(reference) {
@@ -967,6 +1075,17 @@ fn target_script_with_bindings(
     artifacts: &[ArtifactProbe],
     bindings: &[DeploymentImageBinding],
 ) -> String {
+    target_script_with_bindings_and_ports(install, images, artifacts, bindings, &[], "")
+}
+
+fn target_script_with_bindings_and_ports(
+    install: &str,
+    images: &[String],
+    artifacts: &[ArtifactProbe],
+    bindings: &[DeploymentImageBinding],
+    ports: &[PortProbe],
+    project_name: &str,
+) -> String {
     let mut script = format!(
         r#"set -euo pipefail
 INSTALL={install}
@@ -1066,6 +1185,37 @@ echo 'CONTAINERS_CHECKED=yes'
         script.push_str(&remote_artifact_probe_script(index, artifact));
     }
     script.push_str("echo 'ARTIFACTS_CHECKED=yes'\n");
+    if !ports.is_empty() {
+        script.push_str(&format!(
+            r#"OWN_PORTS=$(docker ps --filter label=com.docker.compose.project={project} --format '{{{{.Ports}}}}' 2>/dev/null | tr ',' '\n' | sed -n 's/.*:\([0-9][0-9]*\)->.*/\1/p' | sort -u || true)
+ALL_PORTS=$(docker ps --format '{{{{.Ports}}}}' 2>/dev/null | tr ',' '\n' | sed -n 's/.*:\([0-9][0-9]*\)->.*/\1/p' | sort -u || true)
+"#,
+            project = shell_quote(project_name)
+        ));
+        for (index, probe) in ports.iter().enumerate() {
+            let port = probe.port;
+            let listen_flag = if probe.protocol == "udp" { "-lun" } else { "-ltn" };
+            script.push_str(&format!(
+                r#"if echo "$ALL_PORTS" | grep -qx '{port}'; then
+  if echo "$OWN_PORTS" | grep -qx '{port}'; then
+    printf 'PORT|{index}|owned|当前部署容器\n'
+  else
+    printf 'PORT|{index}|docker|其他 Docker 容器\n'
+  fi
+elif command -v ss >/dev/null 2>&1; then
+  if ss -H {listen_flag} 2>/dev/null | awk '{{print $4}}' | grep -q ':{port}$'; then
+    printf 'PORT|{index}|busy|宿主机进程\n'
+  else
+    printf 'PORT|{index}|free|\n'
+  fi
+else
+  printf 'PORT|{index}|unknown|\n'
+fi
+"#
+            ));
+        }
+        script.push_str("echo 'PORTS_CHECKED=yes'\n");
+    }
     script
 }
 
@@ -1138,6 +1288,7 @@ struct TargetSnapshot {
     containers_checked: bool,
     target_platform: String,
     image_states: HashMap<usize, ImageSnapshot>,
+    port_states: HashMap<usize, PortSnapshot>,
     artifact_states: HashMap<usize, ArtifactSnapshot>,
     artifacts_checked: bool,
 }
@@ -1146,6 +1297,12 @@ struct TargetSnapshot {
 struct ImageSnapshot {
     status: String,
     platform: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PortSnapshot {
+    status: String,
+    occupant: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1214,6 +1371,26 @@ fn parse_target_output(output: &str) -> Result<TargetSnapshot, String> {
                         ImageSnapshot {
                             status: state.to_string(),
                             platform: fields.get(3).copied().unwrap_or_default().to_string(),
+                        },
+                    );
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("PORT|") {
+            let fields: Vec<&str> = rest.splitn(4, '|').collect();
+            if fields.len() >= 3 {
+                if let Ok(index) = fields[0].parse::<usize>() {
+                    let status = match fields[1] {
+                        "free" => "free",
+                        "owned" => "owned",
+                        "docker" => "docker",
+                        "busy" => "busy",
+                        _ => "unknown",
+                    };
+                    target.port_states.insert(
+                        index,
+                        PortSnapshot {
+                            status: status.to_string(),
+                            occupant: fields.get(2).unwrap_or(&"").trim().to_string(),
                         },
                     );
                 }
@@ -1596,6 +1773,47 @@ fn compare_with_artifacts(
             "{invalid_count} 个镜像地址无效，需修正交付包后重新制作制品。"
         ));
     }
+    let port_reviews: Vec<DeploymentPortReview> = published_ports(services)
+        .iter()
+        .enumerate()
+        .map(|(index, probe)| {
+            let snapshot = target.port_states.get(&index);
+            let status = if !target.docker_running {
+                "unknown"
+            } else {
+                snapshot.map(|value| value.status.as_str()).unwrap_or("unknown")
+            };
+            let occupant = snapshot
+                .map(|value| value.occupant.clone())
+                .unwrap_or_default();
+            let available = matches!(status, "free" | "owned");
+            let owned = status == "owned";
+            match status {
+                "docker" => warnings.push(format!(
+                    "端口 {}/{} 已被其他 Docker 容器占用。",
+                    probe.port, probe.protocol
+                )),
+                "busy" => warnings.push(format!(
+                    "端口 {}/{} 已被其他进程占用。",
+                    probe.port, probe.protocol
+                )),
+                "unknown" => warnings.push(format!(
+                    "无法确认端口 {}/{} 的占用状态，部署前请人工确认。",
+                    probe.port, probe.protocol
+                )),
+                _ => {}
+            }
+            DeploymentPortReview {
+                port: probe.port,
+                protocol: probe.protocol.clone(),
+                service: probe.service.clone(),
+                available,
+                owned,
+                status: status.to_string(),
+                occupant,
+            }
+        })
+        .collect();
     let artifact_reviews = artifact_reviews(artifacts, &target.artifact_states);
     let mut artifact_issues = Vec::new();
     if has_deployment {
@@ -1674,6 +1892,7 @@ fn compare_with_artifacts(
         compose_changed: desired_doc != current_doc,
         services: service_reviews,
         images: image_reviews,
+        ports: port_reviews,
         target_platform,
         artifacts: artifact_reviews,
         artifact_issues,
@@ -2898,5 +3117,40 @@ esac
         assert_eq!(target.artifact_states[&0].status, "unconfirmed");
         assert!(target.artifacts_checked);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn published_ports_only_keep_fixed_host_ports_and_protocols() {
+        let services = parse_services(
+            "services:\n  web:\n    image: nginx:1.27\n    ports: ['8080:80', '127.0.0.1:8081:80']\n  udp:\n    image: demo/udp:1\n    ports: ['20000:20000/udp']\n  random:\n    image: demo/random:1\n    ports: ['80']\n  range:\n    image: demo/range:1\n    ports: ['8000-8002:8000-8002']\n",
+        )
+        .unwrap();
+        let ports = published_ports(&services);
+        assert_eq!(ports.len(), 3);
+        assert_eq!(
+            ports
+                .iter()
+                .map(|port| (port.port, port.protocol.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(8080, "tcp"), (8081, "tcp"), (20000, "udp")]
+        );
+    }
+
+    #[test]
+    fn remote_port_probe_uses_the_current_compose_project() {
+        let script = target_script_with_bindings_and_ports(
+            "/srv/demo",
+            &[],
+            &[],
+            &[],
+            &[PortProbe {
+                port: 20000,
+                protocol: "udp".to_string(),
+                service: "udp-lb".to_string(),
+            }],
+            "tt-net-manager",
+        );
+        assert!(script.contains("PORT|0|"));
+        assert!(script.contains("com.docker.compose.project='tt-net-manager'"));
     }
 }

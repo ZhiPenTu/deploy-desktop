@@ -4,14 +4,20 @@ import { selectLocalPath as open } from '../../../api/tauri.js';
 import { connectionInventory } from '../../connections/state.js';
 import { useDesktopProgress } from '../../../shared/composables/useDesktopProgress.js';
 import {
+  exportLocalDockerImages,
+  importRemoteImageBundle,
   inspectDeploymentTransaction,
   inspectBundlePlan,
   inspectDeploymentReview,
   isDesktopApp,
-  listRegistrySources,
+  listLocalDockerImages,
+  loadOfflineImages,
   onImageLibraryProgress,
   onImageManagerProgress,
-  recoverDeploymentTransaction
+  recoverDeploymentTransaction,
+  removeRemoteImageFiles,
+  scanOfflinePackages,
+  uploadRemoteImageBundle
 } from '../../../api/tauri.js';
 import { validInstallDir, createDeploymentContext, contextTarget } from '../domain/context.js';
 import {
@@ -84,6 +90,13 @@ export function useDeploymentWizard(config, emit) {
   const bundlePlan = ref(null),
     imageMediaDir = ref(''),
     importingImages = ref(false);
+  const offlinePackages = ref([]),
+    offlineDir = ref(''),
+    offlineError = ref(''),
+    loadingOfflinePackages = ref(false);
+  const localImages = ref([]),
+    localImagesError = ref(''),
+    loadingLocalImages = ref(false);
   const imageSource = ref('pull');
   const imageRegistrySources = ref([]),
     imagePullSelections = ref({}),
@@ -411,6 +424,39 @@ export function useDeploymentWizard(config, emit) {
     activeStep.value -= 1;
   }
 
+  async function loadLocalImages() {
+    loadingLocalImages.value = true;
+    localImagesError.value = '';
+    try {
+      const images = await listLocalDockerImages();
+      if (disposed) return;
+      localImages.value = Array.isArray(images) ? images : [];
+    } catch (error) {
+      if (disposed) return;
+      localImages.value = [];
+      localImagesError.value = failureText(error, '读取本机镜像');
+    } finally {
+      loadingLocalImages.value = false;
+    }
+  }
+
+  async function loadOfflinePackages() {
+    loadingOfflinePackages.value = true;
+    offlineError.value = '';
+    try {
+      const scan = await scanOfflinePackages();
+      if (disposed) return;
+      offlineDir.value = scan?.offlineDir || '';
+      offlinePackages.value = scan?.files || [];
+    } catch (error) {
+      if (disposed) return;
+      offlinePackages.value = [];
+      offlineError.value = failureText(error, '读取离线镜像包');
+    } finally {
+      loadingOfflinePackages.value = false;
+    }
+  }
+
   async function loadReview() {
     if (!preparedBundle.value) return;
     const current = ++revision;
@@ -423,22 +469,17 @@ export function useDeploymentWizard(config, emit) {
     imageRegistryLoadError.value = '';
     try {
       desktopGuard();
-      const [checked, plan, registry] = await Promise.all([
+      const [checked, plan] = await Promise.all([
         inspectDeploymentReview(preparedBundle.value.dir, config.installDir, target(), imageMediaDir.value),
-        inspectBundlePlan(preparedBundle.value.dir, target()),
-        listRegistrySources()
-          .then((sources) => ({ sources: Array.isArray(sources) ? sources : [], error: '' }))
-          .catch((error) => ({
-            sources: [],
-            error: `读取镜像源失败：${safeText(error?.message || error) || '请稍后重试'}`
-          }))
+        inspectBundlePlan(preparedBundle.value.dir, target())
       ]);
       if (current !== revision || disposed) return;
       review.value = checked;
       bundlePlan.value = plan;
-      imageRegistrySources.value = registry.sources;
-      imageRegistryLoadError.value = registry.error;
-      if (pendingImages(checked.images || []).length) reviewTab.value = 'images';
+      if (pendingImages(checked.images || []).length) {
+        reviewTab.value = 'images';
+        await Promise.all([loadOfflinePackages(), loadLocalImages()]);
+      }
       await inspectTransaction();
     } catch (error) {
       if (current === revision && !disposed) reviewError.value = failureText(error, '核对部署条件');
@@ -635,6 +676,179 @@ export function useDeploymentWizard(config, emit) {
       imagePhase.value = '';
       imageProgress.value = null;
       clearImageCredentials();
+      imageOperationRevision.value = 0;
+    }
+  }
+
+  async function transferImagePackages(root, names, setImagePhase) {
+    const remote = target();
+    const remoteDir = `${config.installDir.replace(/\/+$/, '')}/bundle`;
+    const cleanupFailed = [];
+    if (remote) {
+      setImagePhase('正在向目标主机传输镜像包');
+      const uploaded = await uploadRemoteImageBundle(
+        remote.host,
+        remote.port,
+        remote.user,
+        remote.keyPath,
+        root,
+        remoteDir,
+        names,
+        true
+      );
+      if (!Array.isArray(uploaded) || uploaded.length !== names.length) {
+        throw new Error('镜像包上传结果不完整，请检查目标主机后重试');
+      }
+      for (const name of names) {
+        setImagePhase(`正在导入 ${name}`);
+        const imported = await importRemoteImageBundle(
+          remote.host,
+          remote.port,
+          remote.user,
+          remote.keyPath,
+          remoteDir,
+          [name]
+        );
+        if (!Array.isArray(imported) || !imported.length) {
+          throw new Error(`镜像包 ${name} 导入结果不完整，请重新核对`);
+        }
+        try {
+          await removeRemoteImageFiles(
+            remote.host,
+            remote.port,
+            remote.user,
+            remote.keyPath,
+            remoteDir,
+            [name]
+          );
+        } catch {
+          cleanupFailed.push(name);
+        }
+      }
+    } else {
+      setImagePhase('正在导入本机 Docker');
+      const imported = await loadOfflineImages(root, names);
+      if (!Array.isArray(imported) || !imported.length) {
+        throw new Error('未返回镜像导入结果，请重新核对');
+      }
+    }
+    return cleanupFailed;
+  }
+
+  async function importOfflinePackages(files) {
+    if (busy.value || !preparedBundle.value || !review.value) return;
+    const names = [...new Set((files || []).filter((name) => typeof name === 'string' && name.trim()))];
+    if (!names.length) {
+      reviewError.value = '请选择要上传并导入的离线包';
+      return;
+    }
+    if (!offlineDir.value) {
+      reviewError.value = '未找到本机离线包目录，请先在镜像与离线包中设置保存目录';
+      return;
+    }
+    const operation = ++imageOperationSequence;
+    imageOperationRevision.value = operation;
+    importingImages.value = true;
+    reviewError.value = '';
+    imageDiagnostics.value = '';
+    imageResult.value = '';
+    imageProgress.value = null;
+    clearExecution();
+    const setImagePhase = (message) => {
+      if (disposed || imageOperationRevision.value !== operation) {
+        throw new Error('部署目标已变化，请重新选择项目并比对');
+      }
+      imagePhase.value = message;
+      imageProgress.value = null;
+    };
+    try {
+      desktopGuard();
+      const cleanupFailed = await transferImagePackages(offlineDir.value, names, setImagePhase);
+      setImagePhase('正在重新核对目标镜像');
+      await loadReview();
+      if (!review.value) throw new Error('镜像导入后未能确认目标状态，请重新比对');
+      const remaining = pendingImages(review.value.images || []);
+      imageResult.value = remaining.length
+        ? `已导入 ${names.length} 个离线包，仍有 ${remaining.length} 个镜像未就绪。`
+        : `已上传并导入 ${names.length} 个离线包，目标镜像核对通过。`;
+      if (cleanupFailed.length) {
+        imageDiagnostics.value = `目标机上以下镜像包未能删除：${cleanupFailed.join('、')}`;
+      }
+    } catch (error) {
+      if (imageOperationRevision.value === operation && !disposed) {
+        const message = safeText(error?.message || error);
+        reviewError.value = message || failureText(message, '导入离线镜像包');
+        imageDiagnostics.value = message;
+      }
+    } finally {
+      importingImages.value = false;
+      imagePhase.value = '';
+      imageProgress.value = null;
+      imageOperationRevision.value = 0;
+    }
+  }
+
+  async function importLocalImages(references) {
+    if (busy.value || !preparedBundle.value || !review.value) return;
+    const selected = [...new Set((references || []).filter((reference) =>
+      typeof reference === 'string' && reference.trim()))];
+    if (!selected.length) {
+      reviewError.value = '请选择要上传并导入的本机镜像';
+      return;
+    }
+    const operation = ++imageOperationSequence;
+    imageOperationRevision.value = operation;
+    importingImages.value = true;
+    reviewError.value = '';
+    imageDiagnostics.value = '';
+    imageResult.value = '';
+    imageProgress.value = null;
+    clearExecution();
+    const setImagePhase = (message) => {
+      if (disposed || imageOperationRevision.value !== operation) {
+        throw new Error('部署目标已变化，请重新选择项目并比对');
+      }
+      imagePhase.value = message;
+      imageProgress.value = null;
+    };
+    try {
+      desktopGuard();
+      setImagePhase('正在导出本机镜像');
+      const exported = await exportLocalDockerImages(selected);
+      if (!Array.isArray(exported) || exported.length !== selected.length) {
+        throw new Error('本机镜像导出结果不完整，请重新检查');
+      }
+      const failed = exported.find((item) => item.success !== true);
+      if (failed) throw new Error(failed.message || `导出镜像失败：${failed.reference || ''}`);
+      const paths = exported.map((item) => String(item.path || '').replace(/\\/g, '/'));
+      const roots = new Set(paths.map((path) => path.slice(0, path.lastIndexOf('/'))));
+      if (roots.size !== 1) throw new Error('本机镜像导出位置不一致，请重新检查');
+      const root = [...roots][0];
+      if (!root) throw new Error('无法确认本机镜像导出位置，请重新检查');
+      const names = exported.map((item) => item.fileName).filter(Boolean);
+      if (names.length !== exported.length) throw new Error('本机镜像导出文件名不完整，请重新检查');
+      await loadOfflinePackages();
+      const cleanupFailed = await transferImagePackages(root, names, setImagePhase);
+      setImagePhase('正在重新核对目标镜像');
+      await loadReview();
+      if (!review.value) throw new Error('镜像导入后未能确认目标状态，请重新比对');
+      const remaining = pendingImages(review.value.images || []);
+      imageResult.value = remaining.length
+        ? `已从本机镜像导入 ${names.length} 个，仍有 ${remaining.length} 个镜像未就绪。`
+        : `已从本机镜像导出并导入 ${names.length} 个，目标镜像核对通过。`;
+      if (cleanupFailed.length) {
+        imageDiagnostics.value = `目标机上以下镜像包未能删除：${cleanupFailed.join('、')}`;
+      }
+    } catch (error) {
+      if (imageOperationRevision.value === operation && !disposed) {
+        const message = safeText(error?.message || error);
+        reviewError.value = message || failureText(message, '导入本机镜像');
+        imageDiagnostics.value = message;
+      }
+    } finally {
+      importingImages.value = false;
+      imagePhase.value = '';
+      imageProgress.value = null;
       imageOperationRevision.value = 0;
     }
   }
@@ -880,5 +1094,5 @@ export function useDeploymentWizard(config, emit) {
 
   const { progressStep, progressPercent, progressMessage, elapsedText } = executionFeedback;
 
-  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, autoInstalling, autoInstallMessage, autoInstallPercent, autoInstallSteps, autoInstallError, predownloading, predownloadMessage, predownloadPercent, predownloadError, bundleOptions, bundleArch, bundleVersion, bundleSelection, bundleOptionsLoading, bundleOptionsError, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, autoInstallDocker, predownloadDocker, selectBundleArch, nextStep, previousStep, loadReview, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
+  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, autoInstalling, autoInstallMessage, autoInstallPercent, autoInstallSteps, autoInstallError, predownloading, predownloadMessage, predownloadPercent, predownloadError, bundleOptions, bundleArch, bundleVersion, bundleSelection, bundleOptionsLoading, bundleOptionsError, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, offlinePackages, offlineDir, offlineError, loadingOfflinePackages, localImages, localImagesError, loadingLocalImages, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, autoInstallDocker, predownloadDocker, selectBundleArch, nextStep, previousStep, loadReview, loadOfflinePackages, loadLocalImages, importOfflinePackages, importLocalImages, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
 }

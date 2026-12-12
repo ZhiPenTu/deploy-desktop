@@ -118,8 +118,7 @@ test('部署目标与环境检测步骤展示项目、主机与环境指标', as
   ]);
   await expect(environment.locator('.status-row')).toContainText('Docker 正常运行');
   await expect(environment.locator('.status-row')).toContainText('Compose 已安装');
-  await expect(environment.locator('.el-table__row')).toHaveCount(1);
-  await expect(environment.locator('.el-table__row')).toContainText('管理控制台');
+  await expect(environment.locator('.el-table')).toHaveCount(0);
   await expect(environment.getByRole('button', { name: '下一步：选择制品' })).toBeEnabled();
 
   await environment.getByRole('button', { name: '上一步' }).click();
@@ -277,6 +276,17 @@ const demoDeploymentReview = {
       localFile: ''
     }
   ],
+  ports: [
+    {
+      port: 8080,
+      protocol: 'tcp',
+      service: 'web',
+      available: true,
+      owned: false,
+      status: 'free',
+      occupant: ''
+    }
+  ],
   artifacts: [
     {
       key: 'compose',
@@ -321,489 +331,253 @@ async function openReviewStep(page) {
   if (await expandReview.isVisible()) await expandReview.click();
 }
 
-async function setupImageTransfer(page, options = {}) {
-  const project = { ...localProject, id: 'remote-image-project', hostId: remoteHost.id };
-  const reference = options.digest ? `demo/api@sha256:${'a'.repeat(64)}` : 'demo/api:1.4.0';
+const wizardOfflinePackages = [
+  {
+    name: 'api.tar',
+    sizeBytes: 4096,
+    modifiedMs: 1_760_000_000_000,
+    imageRefs: ['demo/api:1.4.0']
+  },
+  {
+    name: 'web.tar',
+    sizeBytes: 2048,
+    modifiedMs: 1_760_000_000_000,
+    imageRefs: ['demo/web:1.4.0']
+  }
+];
+
+async function setupOfflineImageImport(page, options = {}) {
+  const project = { ...localProject, id: 'remote-offline-project', hostId: remoteHost.id };
+  const apiReference = options.digest
+    ? `demo/api:1.4.0@sha256:${'a'.repeat(64)}`
+    : 'demo/api:1.4.0';
   const initialReview = {
     ...demoDeploymentReview,
     ready: false,
     canIncrementalUpdate: false,
-    missingImages: [reference],
-    unreadyImages: [reference],
-    images: demoDeploymentReview.images.map((image) =>
-      image.imageRef === 'demo/api:1.4.0' ? { ...image, imageRef: reference } : image)
-  };
-  await useDesktopBackend(page, {
-    hosts: [remoteHost], credentials: [sshCredential], projects: [project],
-    activeProjectId: project.id, remoteEnv: localEnv,
-    dialogPath: demoPreparedBundle.dir, preparedBundle: demoPreparedBundle,
-    bundlePlan: demoBundlePlan,
-    deploymentReview: initialReview,
-    registrySources: options.registrySources || []
-  });
-  await page.addInitScript(({ initialReview, options, reference }) => {
-    const original = window.__TAURI_INTERNALS__.invoke;
-    let imported = false;
-    let pulled = false;
-    let bound = false;
-    window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
-      const handled = ['export_deployment_images', 'prepare_local_deployment_images',
-        'upload_remote_image_bundle', 'import_remote_image_bundle', 'scan_local_image_bundle',
-        'pull_deployment_images', 'register_deployment_image_bindings'];
-      if (handled.includes(command)) {
-        window.__deployTestCalls.push({ command, args });
-        if (command === options.failCommand) throw '测试操作失败，请重新比对。';
-        if ((command === 'export_deployment_images' || command === 'prepare_local_deployment_images')
-            && options.pauseExport) {
-          await new Promise((resolve) => { window.__finishImageExport = resolve; });
-        }
-        if (command === 'export_deployment_images' || command === 'prepare_local_deployment_images') return [{
-          reference, fileName: 'api.tar', path: '/offline/api.tar',
-          binding: options.digest ? {
-            reference, imageId: `sha256:${'b'.repeat(64)}`, platform: 'linux/amd64'
-          } : null,
-          success: !options.exportFailed, message: '本机缺少镜像，请选择离线镜像包'
-        }];
-        if (command === 'scan_local_image_bundle') return { files: [{ name: 'api.tar.gz' }, { name: 'other.tar' }] };
-        if (command === 'import_remote_image_bundle') imported = true;
-        if (command === 'register_deployment_image_bindings') bound = true;
-        if (command === 'pull_deployment_images') {
-          pulled = true;
-          return [{ reference, message: '已在目标主机拉取并确认' }];
-        }
-        return ['完成'];
-      }
-      if (command === 'inspect_deployment_review' && (imported || pulled || options.offline)) {
-        window.__deployTestCalls.push({ command, args });
-        const ready = (pulled || (imported && (!options.digest || bound))) && !options.stillMissing;
+    images: demoDeploymentReview.images.map((image) => {
+      if (image.imageRef === 'demo/api:1.4.0') return { ...image, imageRef: apiReference };
+      if (image.imageRef === 'demo/web:1.4.0') {
         return {
-          ...initialReview, ready, canIncrementalUpdate: ready,
-          missingImages: ready ? [] : [reference],
-          unreadyImages: ready ? [] : [reference],
-          images: initialReview.images.map((image) => image.imageRef === reference && ready
-            ? {
-                ...image,
-                dockerPresent: true,
-                status: 'ready',
-                platform: 'linux/amd64',
-                detail: '目标 Docker 已具备该镜像',
-                pullable: false,
-                localFile: 'api.tar.gz'
-              }
-            : { ...image,
-                localFile: image.imageRef === reference ? 'api.tar.gz' : image.localFile
-              })
+          ...image,
+          status: 'platform_mismatch',
+          platform: 'linux/arm64',
+          detail: '现有镜像为 linux/arm64，目标为 linux/amd64',
+          pullable: true
         };
       }
-      return original(command, args);
-    };
-  }, { initialReview, options, reference });
-  await openReviewStep(page);
-  await page.getByRole('tab', { name: '镜像与修复' }).click();
-  await page.locator('.image-preparation')
-    .getByText(options.pull ? '从镜像仓库拉取' : '本机拉取后传入', { exact: true })
-    .click();
-}
-
-async function setupLocalImagePull(page, options = {}) {
-  const initialReview = options.platformMismatch
-    ? {
-        ...demoDeploymentReview,
-        ready: true,
-        canIncrementalUpdate: true,
-        targetPlatform: 'linux/arm64',
-        missingImages: [],
-        unreadyImages: ['demo/api:1.4.0'],
-        issues: [],
-        warnings: ['1 个镜像与目标架构不匹配，仍可尝试部署，启动失败会自动恢复上一版本。'],
-        images: demoDeploymentReview.images.map((image) =>
-          image.imageRef === 'demo/api:1.4.0'
-            ? {
-                ...image,
-                dockerPresent: true,
-                status: 'platform_mismatch',
-                platform: 'linux/amd64',
-                targetPlatform: 'linux/arm64',
-                detail: '现有镜像为 linux/amd64，目标为 linux/arm64；可重新拉取适配架构的版本',
-                pullable: true
-              }
-            : image
-        )
-      }
-    : { ...demoDeploymentReview, ready: false, canIncrementalUpdate: false };
+      return image;
+    })
+  };
+  const readyReview = {
+    ...demoDeploymentReview,
+    ready: true,
+    canIncrementalUpdate: true,
+    missingImages: [],
+    unreadyImages: [],
+    images: demoDeploymentReview.images.map((image) =>
+      image.imageRef === 'demo/api:1.4.0'
+        ? {
+            ...image,
+            imageRef: apiReference,
+            dockerPresent: true,
+            status: 'ready',
+            platform: 'linux/amd64',
+            detail: '目标 Docker 已具备该镜像',
+            pullable: false,
+            localFile: 'api.tar'
+          }
+        : image)
+  };
   await useDesktopBackend(page, {
-    hosts: [localHost],
-    projects: [localProject],
-    activeProjectId: localProject.id,
+    hosts: [remoteHost],
+    credentials: [sshCredential],
+    projects: [project],
+    activeProjectId: project.id,
     localEnv,
+    remoteEnv: localEnv,
     dialogPath: demoPreparedBundle.dir,
     preparedBundle: demoPreparedBundle,
     bundlePlan: demoBundlePlan,
     deploymentReview: initialReview,
-    registrySources: options.registrySources || []
+    offlineDir: '/offline',
+    offlinePackages: wizardOfflinePackages,
+    dockerImages: options.dockerImages || []
   });
-  await page.addInitScript(({ initialReview, options }) => {
+  await page.addInitScript(({ readyReview }) => {
     const original = window.__TAURI_INTERNALS__.invoke;
-    let pulled = false;
+    let imported = false;
     window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
-      if (command === 'pull_deployment_images') {
+      if (command === 'import_remote_image_bundle') {
         window.__deployTestCalls.push({ command, args });
-        if (options.failPull) throw '拉取镜像失败，请检查网络和仓库权限。';
-        pulled = true;
-        return [{ reference: 'demo/api:1.4.0', message: '已拉取并确认' }];
+        imported = true;
+        return ['Loaded image'];
       }
-      if (command === 'inspect_deployment_review' && pulled) {
-        window.__deployTestCalls.push({ command, args });
-        const ready = !options.stillMissingAfterPull;
-        return {
-          ...initialReview,
-          ready,
-          canIncrementalUpdate: ready,
-          warnings: ready ? [] : initialReview.warnings,
-          missingImages: ready ? [] : initialReview.missingImages,
-          unreadyImages: ready ? [] : initialReview.unreadyImages,
-          images: initialReview.images.map((image) => image.imageRef === 'demo/api:1.4.0' && ready
-            ? {
-                ...image,
-                dockerPresent: true,
-                status: 'ready',
-                platform: 'linux/amd64',
-                detail: '目标 Docker 已具备该镜像',
-                pullable: false
-              }
-            : image)
-        };
+      if (command === 'inspect_deployment_review' && imported) {
+        return structuredClone(readyReview);
       }
       return original(command, args);
     };
-  }, { initialReview, options });
+  }, { readyReview });
   await openReviewStep(page);
   await page.getByRole('tab', { name: '镜像与修复' }).click();
 }
 
-test('局域网目标可从本机拉取并传入镜像，核对通过后才能继续', async ({ page }) => {
+test('部署核对页展示本机离线包，勾选后上传并导入', async ({ page }) => {
   const problems = [];
-  page.on('pageerror', (error) => problems.push(error.message));
-  page.on('console', (message) => { if (['error', 'warning'].includes(message.type())) problems.push(message.text()); });
-  await page.setViewportSize({ width: 1440, height: 1080 });
-  await setupImageTransfer(page);
-  await expect(page).toHaveTitle(/部署/);
-  expect(page.url()).toContain('127.0.0.1:4173');
-  await expect(page.locator('vite-error-overlay')).toHaveCount(0);
-  await expect(page.getByRole('radio', { name: '本机拉取后传入', exact: true })).toBeChecked();
-  await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeDisabled();
-  await page.screenshot({ path: '/tmp/deploy-missing-images-desktop.png', fullPage: true, animations: 'disabled' });
-  await page.getByRole('button', { name: '本机拉取并传入' }).click();
-  const dialog = page.getByRole('dialog', { name: '确认本机拉取并传入' });
-  await expect(dialog).toContainText(remoteHost.name);
-  await expect(dialog).toContainText('1 个可处理镜像');
-  await expect(dialog).toContainText('目标机无需访问镜像仓库');
-  await expect(dialog).toContainText('运行中的服务不会重启');
-  await expect(
-    page.locator('.image-preparation').getByRole('button', { name: '重新检查', exact: true })
-  ).toBeDisabled();
-  await dialog.getByRole('button', { name: '拉取并传入', exact: true }).click();
-  await expect(dialog).toBeHidden();
-  await expect(
-    page.getByText('本机镜像已按目标架构传入并导入，目标镜像核对通过。', { exact: true })
-  ).toBeVisible();
-  await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeEnabled();
-  await expect(page.locator('.image-preparation')).toContainText('镜像已就绪');
-  const calls = await page.evaluate(() => window.__deployTestCalls);
-  const writes = calls.filter((item) =>
-    ['prepare_local_deployment_images', 'upload_remote_image_bundle', 'import_remote_image_bundle'].includes(item.command));
-  expect(writes.map((item) => item.command)).toEqual([
-    'prepare_local_deployment_images', 'upload_remote_image_bundle', 'import_remote_image_bundle'
-  ]);
-  expect(writes[0].args.references).toEqual(['demo/api:1.4.0']);
-  expect(writes[1].args).toMatchObject({ host: remoteHost.address, port: remoteHost.port,
-    user: sshCredential.username, localDir: '/offline', files: ['api.tar'], overwrite: false });
-  expect(writes[2].args.remoteBundleDir).toBe(writes[1].args.remoteBundleDir);
-  await page.screenshot({ path: '/tmp/deploy-missing-images-complete.png', fullPage: true, animations: 'disabled' });
-  expect(problems).toEqual([]);
-});
+  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
+  page.on('console', (message) => {
+    if (['error', 'warning'].includes(message.type())) problems.push(message.text());
+  });
 
-test('摘要镜像传入后核对内容再登记，通过后才允许继续', async ({ page }) => {
-  await setupImageTransfer(page, { digest: true });
-  await expect(page.getByRole('button', { name: '本机拉取并传入' })).toBeEnabled();
-  await page.getByRole('button', { name: '本机拉取并传入' }).click();
-  await page.getByRole('dialog', { name: '确认本机拉取并传入' })
-    .getByRole('button', { name: '拉取并传入', exact: true }).click();
-  await expect(page.getByText('本机镜像已按目标架构传入并导入，目标镜像核对通过。', { exact: true })).toBeVisible();
-  const calls = await page.evaluate(() => window.__deployTestCalls);
-  const registration = calls.find((call) => call.command === 'register_deployment_image_bindings');
-  expect(registration.args.references).toEqual([`demo/api@sha256:${'a'.repeat(64)}`]);
-  expect(registration.args.expected).toEqual([{
-    reference: `demo/api@sha256:${'a'.repeat(64)}`,
-    imageId: `sha256:${'b'.repeat(64)}`,
-    platform: 'linux/amd64'
-  }]);
-  await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeEnabled();
-});
+  await setupOfflineImageImport(page);
 
-test('摘要镜像内容核对失败时不显示传入成功', async ({ page }) => {
-  await setupImageTransfer(page, { digest: true, failCommand: 'register_deployment_image_bindings' });
-  await page.getByRole('button', { name: '本机拉取并传入' }).click();
-  await page.getByRole('dialog', { name: '确认本机拉取并传入' })
-    .getByRole('button', { name: '拉取并传入', exact: true }).click();
-  await expect(page.locator('.step-card .el-alert--error')).toBeVisible();
-  await expect(page.getByText('本机镜像已按目标架构传入并导入，目标镜像核对通过。', { exact: true })).toBeHidden();
-  await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeDisabled();
-});
-
-test('本机可按清单从镜像仓库拉取待处理镜像并重新核对', async ({ page }) => {
-  const problems = [];
-  page.on('pageerror', (error) => problems.push(error.message));
-  page.on('console', (message) => { if (['error', 'warning'].includes(message.type())) problems.push(message.text()); });
-  await setupLocalImagePull(page);
+  await expect(page.getByRole('radio', { name: '从镜像仓库拉取' })).toHaveCount(0);
+  await expect(page.getByRole('radio', { name: '本机拉取后传入' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '选择目录' })).toHaveCount(0);
 
   const preparation = page.locator('.image-preparation');
-  await expect(page.getByRole('radio', { name: '从镜像仓库拉取', exact: true })).toBeChecked();
-  await expect(preparation).toContainText('缺失 1 个');
-  await expect(preparation).toContainText('未找到匹配的镜像源');
-  await expect(preparation.getByRole('button', { name: '拉取 1 个镜像' })).toBeVisible();
-  await page.screenshot({ path: '/tmp/deploy-image-pull-local.png', fullPage: true, animations: 'disabled' });
-
-  await preparation.getByRole('button', { name: '拉取 1 个镜像' }).click();
-  const dialog = page.getByRole('dialog', { name: '确认拉取镜像' });
-  await expect(dialog).toContainText('在本机按清单地址拉取 1 个可处理镜像到本机 Docker');
-  await expect(dialog).toContainText('运行中的服务不会重启');
-  await dialog.getByRole('button', { name: '开始拉取', exact: true }).click();
-
-  await expect(page.getByText('待处理镜像已拉取，目标镜像核对通过。', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeEnabled();
-  const calls = await page.evaluate(() => window.__deployTestCalls);
-  const pull = calls.find((item) => item.command === 'pull_deployment_images');
-  expect(pull.args).toMatchObject({
-    bundleDir: demoPreparedBundle.dir,
-    references: ['demo/api:1.4.0'],
-    host: null,
-    port: null,
-    user: null,
-    keyPath: null,
-    registrySourceId: null,
-    password: null,
-    installDir: '/srv/deploy-demo',
-    registryCredentials: []
-  });
-  expect(problems).toEqual([]);
-});
-
-test('镜像拉取失败时保留缺失状态并允许重试', async ({ page }) => {
-  await setupLocalImagePull(page, { failPull: true });
-  await page.getByRole('button', { name: '拉取 1 个镜像' }).click();
-  await page.getByRole('dialog', { name: '确认拉取镜像' })
-    .getByRole('button', { name: '开始拉取', exact: true })
-    .click();
-
-  await expect(page.locator('.step-card .el-alert--error')).toBeVisible();
-  await expect(page.locator('.step-card .el-alert--error')).toContainText('拉取镜像失败');
-  await expect(page.locator('.step-card .el-alert--error')).not.toContainText('Error:');
+  await expect(preparation).toContainText('从离线镜像包准备');
+  await expect(preparation).toContainText('api.tar');
+  await expect(preparation).toContainText('web.tar');
+  await expect(preparation).toContainText('离线包目录：/offline');
+  await expect(preparation).toContainText('手动拉取');
+  await expect(preparation.locator('pre')).toContainText('docker pull --platform linux/amd64 demo/api:1.4.0');
   await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeDisabled();
-  await expect(page.getByRole('button', { name: '拉取 1 个镜像' })).toBeEnabled();
-  await expect(page.getByText('待处理镜像已拉取，目标镜像核对通过。', { exact: true })).toBeHidden();
-  await page.getByText('查看镜像处理详情', { exact: true }).click();
-  await expect(page.locator('.image-diagnostics pre')).not.toBeEmpty();
-});
 
-test('架构不匹配会说明原因并提供重新拉取按钮', async ({ page }) => {
-  await setupLocalImagePull(page, { platformMismatch: true });
-  const review = page
-    .locator('.step-card')
-    .filter({ has: page.getByRole('heading', { name: '核对目标环境' }) });
-  const rows = review.getByRole('tabpanel').locator('.el-table__row');
-  await expect(rows.nth(1)).toContainText('架构不匹配');
-  await expect(rows.nth(1)).toContainText('现有镜像为 linux/amd64，目标为 linux/arm64');
-  await expect(review.getByText('未确认', { exact: true })).toHaveCount(0);
+  const apiRow = preparation.locator('.el-table__row', { hasText: 'api.tar' });
+  await apiRow.locator('.el-checkbox').click();
+  await expect(preparation).toContainText('已选择 1 个离线包');
+  await preparation.getByRole('button', { name: '上传并导入' }).click();
+
+  await expect(
+    page.getByText('已上传并导入 1 个离线包，目标镜像核对通过。', { exact: true })
+  ).toBeVisible();
   await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeEnabled();
-  await expect(review.getByText('架构不匹配').first()).toBeVisible();
 
-  await review.getByRole('button', { name: '拉取 1 个镜像' }).click();
-  await page.getByRole('dialog', { name: '确认拉取镜像' })
-    .getByRole('button', { name: '开始拉取', exact: true })
-    .click();
-  await expect(page.getByText('待处理镜像已拉取，目标镜像核对通过。', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeEnabled();
-});
-
-test('拉取成功但复核仍缺失时不显示成功', async ({ page }) => {
-  await setupLocalImagePull(page, { stillMissingAfterPull: true });
-  await page.getByRole('button', { name: '拉取 1 个镜像' }).click();
-  await page.getByRole('dialog', { name: '确认拉取镜像' })
-    .getByRole('button', { name: '开始拉取', exact: true })
-    .click();
-
-  await expect(page.locator('.step-card .el-alert--error')).toContainText(
-    '仍有 1 个镜像未就绪'
-  );
-  await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeDisabled();
-  await expect(page.getByText('待处理镜像已拉取，目标镜像核对通过。', { exact: true })).toBeHidden();
-});
-
-test('远程拉取按仓库分组显示镜像源并使用本次凭据', async ({ page }) => {
-  const problems = [];
-  page.on('pageerror', (error) => problems.push(error.message));
-  page.on('console', (message) => { if (['error', 'warning'].includes(message.type())) problems.push(message.text()); });
-  await setupImageTransfer(page, {
-    pull: true,
-    registrySources: [
-      {
-        id: 'registry-docker',
-        name: 'Docker Hub',
-        address: 'docker.io',
-        namespace: '',
-        username: 'reader',
-        hasPassword: false
-      },
-      {
-        id: 'registry-unrelated',
-        name: '其他仓库',
-        address: 'registry.example.com',
-        namespace: '',
-        username: 'reader',
-        hasPassword: true
-      }
-    ]
-  });
-
-  await expect(page.getByRole('radio', { name: '从镜像仓库拉取', exact: true })).toBeChecked();
-  const sourceSelect = page.locator('.registry-group .el-select');
-  await sourceSelect.click();
-  await expect(page.getByRole('option', { name: /Docker Hub/ })).toBeVisible();
-  await expect(page.getByRole('option', { name: /其他仓库/ })).toHaveCount(0);
-  await page.getByRole('option', { name: /Docker Hub/ }).click();
-  await page.getByRole('textbox', { name: '镜像源密码' }).fill('secret');
-  await page.screenshot({ path: '/tmp/deploy-image-pull-remote.png', fullPage: true, animations: 'disabled' });
-
-  await page.getByRole('button', { name: '拉取 1 个镜像' }).click();
-  const dialog = page.getByRole('dialog', { name: '确认拉取镜像' });
-  await expect(dialog).toContainText(`到${remoteHost.name}`);
-  await dialog.getByRole('button', { name: '开始拉取', exact: true }).click();
-
-  await expect(page.getByText('待处理镜像已拉取，目标镜像核对通过。', { exact: true })).toBeVisible();
   const calls = await page.evaluate(() => window.__deployTestCalls);
-  const pull = calls.find((item) => item.command === 'pull_deployment_images');
-  expect(pull.args).toMatchObject({
-    references: ['demo/api:1.4.0'],
+  const upload = calls.find((item) => item.command === 'upload_remote_image_bundle');
+  expect(upload.args).toMatchObject({
     host: remoteHost.address,
     port: remoteHost.port,
     user: sshCredential.username,
-    registrySourceId: null,
-    password: null,
-    registryCredentials: [{ registrySourceId: 'registry-docker', password: 'secret' }]
+    localDir: '/offline',
+    remoteBundleDir: '/srv/deploy-demo/bundle',
+    files: ['api.tar'],
+    overwrite: true
+  });
+  const imported = calls.find((item) => item.command === 'import_remote_image_bundle');
+  expect(imported.args).toMatchObject({
+    remoteBundleDir: '/srv/deploy-demo/bundle',
+    files: ['api.tar']
+  });
+  const removed = calls.find((item) => item.command === 'remove_remote_image_files');
+  expect(removed.args).toMatchObject({
+    remoteBundleDir: '/srv/deploy-demo/bundle',
+    files: ['api.tar']
   });
   expect(problems).toEqual([]);
 });
 
-test('重新检查后保留镜像源选择并沿用本次填写的密码', async ({ page }) => {
+test('部署核对页可从本机镜像勾选上传并导入', async ({ page }) => {
   const problems = [];
-  page.on('pageerror', (error) => problems.push(error.message));
-  page.on('console', (message) => { if (['error', 'warning'].includes(message.type())) problems.push(message.text()); });
-  await setupImageTransfer(page, {
-    pull: true,
-    registrySources: [
+  page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
+  page.on('console', (message) => {
+    if (['error', 'warning'].includes(message.type())) problems.push(message.text());
+  });
+
+  await setupOfflineImageImport(page, {
+    dockerImages: [
       {
-        id: 'registry-docker',
-        name: 'Docker Hub',
-        address: 'docker.io',
-        namespace: '',
-        username: 'reader',
-        hasPassword: true
+        reference: 'demo/api:1.4.0',
+        repository: 'demo/api',
+        tag: '1.4.0',
+        id: `sha256:${'a'.repeat(64)}`,
+        digest: '',
+        sizeBytes: 4096,
+        sizeText: '4.0 KB',
+        architecture: 'linux/amd64',
+        createdText: '3 天前',
+        exportable: true
+      },
+      {
+        reference: 'demo/web:1.4.0',
+        repository: 'demo/web',
+        tag: '1.4.0',
+        id: `sha256:${'b'.repeat(64)}`,
+        digest: '',
+        sizeBytes: 2048,
+        sizeText: '2.0 KB',
+        architecture: 'linux/amd64',
+        createdText: '3 天前',
+        exportable: true
       }
     ]
   });
 
-  const sourceSelect = page.locator('.registry-group .el-select');
-  await sourceSelect.click();
-  await page.getByRole('option', { name: /Docker Hub/ }).click();
-  const password = page.getByRole('textbox', { name: '镜像源密码' });
-  await expect(password).toHaveAttribute('placeholder', '留空使用已保存的密码');
-  await password.fill('override-secret');
+  const local = page.locator('.local-preparation');
+  await expect(local).toContainText('从本机镜像准备');
+  await expect(local).toContainText('demo/api:1.4.0');
+  await expect(local).toContainText('linux/amd64');
+  await expect(local).toContainText('可用');
 
-  await page.locator('.image-preparation')
-    .getByRole('button', { name: '重新检查', exact: true })
-    .click();
-  await expect(page.locator('.registry-group .el-select')).toContainText('Docker Hub（docker.io）');
-  await expect(page.getByRole('textbox', { name: '镜像源密码' })).toHaveValue('override-secret');
+  const apiRow = local.locator('.el-table__row', { hasText: 'demo/api:1.4.0' });
+  await apiRow.locator('.el-checkbox').click();
+  await expect(local).toContainText('已选择 1 个本机镜像');
+  await local.getByRole('button', { name: '上传并导入' }).click();
 
-  await page.getByRole('button', { name: '拉取 1 个镜像' }).click();
-  await page.getByRole('dialog', { name: '确认拉取镜像' })
-    .getByRole('button', { name: '开始拉取', exact: true })
-    .click();
-  await expect(page.getByText('待处理镜像已拉取，目标镜像核对通过。', { exact: true })).toBeVisible();
+  await expect(
+    page.getByText('已从本机镜像导出并导入 1 个，目标镜像核对通过。', { exact: true })
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeEnabled();
+
   const calls = await page.evaluate(() => window.__deployTestCalls);
-  const pull = calls.find((item) => item.command === 'pull_deployment_images');
-  expect(pull.args.registryCredentials).toEqual([
-    { registrySourceId: 'registry-docker', password: 'override-secret' }
-  ]);
+  const exported = calls.find((item) => item.command === 'export_local_docker_images');
+  expect(exported.args.references).toEqual(['demo/api:1.4.0']);
+  const upload = calls.find((item) => item.command === 'upload_remote_image_bundle');
+  expect(upload.args).toMatchObject({
+    localDir: '/offline',
+    remoteBundleDir: '/srv/deploy-demo/bundle',
+    files: ['demo_api_1.4.0.tar'],
+    overwrite: true
+  });
+  const imported = calls.find((item) => item.command === 'import_remote_image_bundle');
+  expect(imported.args).toMatchObject({
+    remoteBundleDir: '/srv/deploy-demo/bundle',
+    files: ['demo_api_1.4.0.tar']
+  });
   expect(problems).toEqual([]);
 });
 
-test('按摘要固定的镜像不通过离线镜像包传输，并说明需要目标主机拉取', async ({ page }) => {
-  const digestReference = `demo/api@sha256:${'a'.repeat(64)}`;
-  const project = { ...localProject, id: 'digest-image-project', hostId: remoteHost.id };
-  await useDesktopBackend(page, {
-    hosts: [remoteHost], credentials: [sshCredential], projects: [project],
-    activeProjectId: project.id, remoteEnv: localEnv,
-    dialogPath: demoPreparedBundle.dir, preparedBundle: demoPreparedBundle,
-    bundlePlan: demoBundlePlan,
-    deploymentReview: {
-      ...demoDeploymentReview,
-      ready: false,
-      canIncrementalUpdate: false,
-      missingImages: [digestReference],
-      unreadyImages: [digestReference],
-      images: [
-        { ...demoDeploymentReview.images[0], status: 'ready', pullable: false },
-        {
-          ...demoDeploymentReview.images[1],
-          imageRef: digestReference,
-          detail: '目标 Docker 中没有该镜像，可拉取或导入',
-          pullable: true
-        }
-      ]
-    }
-  });
-  await openReviewStep(page);
-  await page.getByRole('tab', { name: '镜像与修复' }).click();
-  await page.locator('.image-preparation').getByText('离线镜像包', { exact: true }).click();
-  await expect(page.locator('.digest-alert')).toContainText('离线镜像包无法核对仓库摘要');
-  await expect(page.locator('.digest-alert')).toContainText(digestReference);
-  await expect(page.getByRole('button', { name: '传输并导入镜像' })).toHaveCount(0);
+test('固定摘要的手动拉取去掉摘要并按标签拉取', async ({ page }) => {
+  await setupOfflineImageImport(page, { digest: true });
+  const preparation = page.locator('.image-preparation');
+  await expect(preparation.locator('pre')).toContainText(
+    'docker pull --platform linux/amd64 demo/api:1.4.0'
+  );
+  await expect(preparation.locator('pre')).not.toContainText('sha256:');
+  await expect(preparation).toContainText('需要重新生成制品');
 });
 
-test('取消镜像传输时不导出、不上传、不导入', async ({ page }) => {
-  await setupImageTransfer(page);
-  await page.getByRole('button', { name: '本机拉取并传入' }).click();
-  await page.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();
-  await expect(page.getByRole('button', { name: '本机拉取并传入' })).toBeEnabled();
-  expect(await page.evaluate(() => window.__deployTestCalls.filter((item) =>
-    ['prepare_local_deployment_images', 'upload_remote_image_bundle', 'import_remote_image_bundle'].includes(item.command)))).toEqual([]);
-});
-
-for (const [label, options, imports] of [
-  ['导出失败', { exportFailed: true }, 0],
-  ['上传失败', { failCommand: 'upload_remote_image_bundle' }, 0],
-  ['导入失败', { failCommand: 'import_remote_image_bundle' }, 1],
-  ['导入后仍缺失', { stillMissing: true }, 1]
-]) {
-  test(`镜像${label}时保留缺失状态并允许重试`, async ({ page }) => {
-    await setupImageTransfer(page, options);
-    await page.getByRole('button', { name: '本机拉取并传入' }).click();
-    await page.getByRole('dialog').getByRole('button', { name: '拉取并传入', exact: true }).click();
-    await expect(page.locator('.step-card .el-alert--error')).toBeVisible();
-    await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeDisabled();
-    await expect(page.getByRole('button', { name: '本机拉取并传入' })).toBeEnabled();
-    await expect(
-      page.getByText('本机镜像已按目标架构传入并导入，目标镜像核对通过。', { exact: true })
-    ).toBeHidden();
-    await expect(page.locator('.step-card .el-alert--error')).not.toContainText('Error:');
-    expect(await page.evaluate(() => window.__deployTestCalls.filter((item) =>
-      item.command === 'import_remote_image_bundle').length)).toBe(imports);
-    await page.getByText('查看镜像处理详情', { exact: true }).click();
-    await expect(page.locator('.image-diagnostics pre')).not.toBeEmpty();
+test('部署核对页保留手动拉取指令', async ({ page }) => {
+  await setupOfflineImageImport(page);
+  const preparation = page.locator('.image-preparation');
+  await expect(preparation).toContainText('手动拉取');
+  await expect(preparation).toContainText('复制指令');
+  await expect(preparation.locator('pre')).toContainText('docker pull --platform linux/amd64 demo/api:1.4.0');
+  await expect(preparation.locator('pre')).toContainText(
+    'docker pull --platform linux/amd64 demo/web:1.4.0'
+  );
+  await preparation.getByRole('button', { name: '打开终端' }).click();
+  const terminal = await page.evaluate(() =>
+    window.__deployTestCalls.find((item) => item.command === 'open_ssh_terminal')
+  );
+  expect(terminal.args).toMatchObject({
+    host: remoteHost.address,
+    port: remoteHost.port,
+    user: sshCredential.username
   });
-}
+});
 
 test('Compose 项目切换需要显式确认并说明数据卷影响', async ({ page }, testInfo) => {
   const problems = [];
@@ -841,7 +615,6 @@ test('Compose 项目切换需要显式确认并说明数据卷影响', async ({ 
     '本次部署会切换 Compose 项目：tt-net-manager-lowmem -> tt-net-manager'
   );
   await expect(review.locator('.el-alert--warning')).toContainText('旧项目数据卷会保留');
-  await review.getByRole('button', { name: '下一步：部署版本' }).click();
   await page.evaluate(() => {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
@@ -910,39 +683,6 @@ test('Compose 项目切换需要显式确认并说明数据卷影响', async ({ 
   expect(problems).toEqual([]);
 });
 
-test('离线镜像包只传输缺失项对应文件，并在窄窗口中正常操作', async ({ page }) => {
-  await page.setViewportSize({ width: 800, height: 1000 });
-  await setupImageTransfer(page, { offline: true });
-  await expectStepperFits(page);
-  await page.locator('.image-preparation').getByText('离线镜像包', { exact: true }).click();
-  await page.getByRole('textbox', { name: '镜像介质目录' }).fill('/media/offline');
-  await page.screenshot({ path: '/tmp/deploy-missing-images-narrow.png', fullPage: true, animations: 'disabled' });
-  await page.getByRole('button', { name: '传输并导入镜像' }).click();
-  await page.getByRole('dialog').getByRole('button', { name: '传输并导入', exact: true }).click();
-  await expect(page.getByText('待处理镜像已导入，目标主机镜像核对通过。', { exact: true })).toBeVisible();
-  const calls = await page.evaluate(() => window.__deployTestCalls);
-  expect(calls.filter((item) => item.command === 'export_deployment_images')).toHaveLength(0);
-  expect(calls.find((item) => item.command === 'upload_remote_image_bundle').args).toMatchObject({
-    localDir: '/media/offline', files: ['api.tar.gz']
-  });
-});
-
-test('导出期间展示阶段状态并阻止重复操作', async ({ page }) => {
-  await setupImageTransfer(page, { pauseExport: true });
-  await page.getByRole('button', { name: '本机拉取并传入' }).click();
-  await page.getByRole('dialog').getByRole('button', { name: '拉取并传入', exact: true }).click();
-  await expect(page.locator('.image-progress')).toContainText('正在本机按目标架构准备镜像');
-  await expect(page.getByRole('button', { name: '本机拉取并传入' })).toBeDisabled();
-  await expect(
-    page.locator('.image-preparation').getByRole('button', { name: '重新检查', exact: true })
-  ).toBeDisabled();
-  await expect(page.getByRole('radio', { name: '离线镜像包', exact: true })).toBeDisabled();
-  await page.evaluate(() => window.__finishImageExport());
-  await expect(
-    page.getByText('本机镜像已按目标架构传入并导入，目标镜像核对通过。', { exact: true })
-  ).toBeVisible();
-});
-
 test('部署版本页展示服务、镜像与配置差异', async ({ page }) => {
   const problems = [];
   page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
@@ -997,11 +737,17 @@ test('部署版本页展示服务、镜像与配置差异', async ({ page }) => 
   await expect(activeRows().nth(1)).toContainText('缺失');
   await expect(activeRows().nth(1)).toContainText('目标 Docker 中没有该镜像');
 
-  await expect(review.locator('.image-preparation')).toContainText('准备待处理镜像');
-  await expect(review.getByRole('radio', { name: '从镜像仓库拉取', exact: true })).toBeChecked();
-  await expect(review.getByRole('button', { name: '拉取 1 个镜像' })).toBeVisible();
+  await expect(review.locator('.image-preparation')).toContainText('从离线镜像包准备');
+  await expect(review.locator('.image-preparation')).toContainText('离线包目录中没有文件');
+  await expect(review.getByRole('button', { name: '上传并导入' })).toBeDisabled();
   await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeDisabled();
   await expect(page.locator('.review-summary')).toContainText('需要先处理阻断项');
+
+  await review.getByRole('tab', { name: '端口检查' }).click();
+  await expect(activeRows()).toHaveCount(1);
+  await expect(activeRows().nth(0)).toContainText('8080');
+  await expect(activeRows().nth(0)).toContainText('web');
+  await expect(activeRows().nth(0)).toContainText('空闲');
 
   await review.getByRole('button', { name: '查看配置对比' }).click();
   const dialog = page.locator('.config-diff-dialog');
@@ -1066,7 +812,7 @@ test('部署版本页在镜像齐全时显示就绪状态并允许部署', async
   await expect(review.locator('.status-row')).toContainText('2 个服务');
   await expect(review.getByText('配置有变化', { exact: false })).toBeHidden();
   await expect(review.locator('.image-preparation')).toContainText('镜像已就绪');
-  await expect(review.getByRole('button', { name: '下一步：部署版本' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: '开始完整版本部署' })).toBeEnabled();
   await review.getByRole('tab', { name: '服务清单比对' }).click();
   const serviceRows = review.getByRole('tabpanel').locator('.el-table__row');
   await expect(serviceRows).toHaveCount(2);
@@ -1216,9 +962,10 @@ test('部署版本步骤展示完整部署范围与恢复说明', async ({ page 
   const step = page
     .locator('.step-card')
     .filter({ has: page.getByRole('heading', { name: '部署完整版本' }) });
-  await expect(step.locator('.desc')).toContainText('部署目录 /srv/deploy-demo');
-  await expect(step.locator('.desc')).toContainText('制品版本 v1.4.0');
-  await expect(step.locator('.desc')).toContainText('全部服务');
+  const executeDesc = step.locator('.execute-section .desc');
+  await expect(executeDesc).toContainText('部署目录 /srv/deploy-demo');
+  await expect(executeDesc).toContainText('制品版本 v1.4.0');
+  await expect(executeDesc).toContainText('全部服务');
 
   await expect(step.locator('.summary-item').filter({ hasText: '部署方式' })).toContainText('完整版本部署');
   await expect(step.locator('.summary-item').filter({ hasText: '失败处理' })).toContainText('自动恢复上一版本');
@@ -1351,7 +1098,6 @@ test('新版本失败并恢复上一版本时显示恢复结果与事务快照',
   const review = page
     .locator('.step-card')
     .filter({ has: page.getByRole('heading', { name: '核对目标环境' }) });
-  await review.getByRole('button', { name: '下一步：部署版本' }).click();
   await page.evaluate(() => {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
@@ -1418,7 +1164,6 @@ test('旧版本无法启动时说明数据已恢复但服务未启动', async ({
   const review = page
     .locator('.step-card')
     .filter({ has: page.getByRole('heading', { name: '核对目标环境' }) });
-  await review.getByRole('button', { name: '下一步：部署版本' }).click();
   await page.evaluate(() => {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
@@ -1477,7 +1222,6 @@ for (const scenario of [
       }
     });
     await openReviewStep(page);
-    await page.getByRole('button', { name: '下一步：部署版本' }).click();
     await page.evaluate((item) => {
       const invoke = window.__TAURI_INTERNALS__.invoke;
       window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {

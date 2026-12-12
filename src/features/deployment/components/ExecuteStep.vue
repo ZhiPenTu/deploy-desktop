@@ -1,5 +1,5 @@
 <template>
-  <div class="step-card">
+  <div :class="embedded ? 'execute-section' : 'step-card'">
     <h3>部署完整版本</h3>
     <p class="desc">
       目标 {{ targetLabel }}，部署目录 {{ installDir }}，制品版本 {{ version || '未标记' }}。
@@ -209,6 +209,7 @@ import { computed } from 'vue';
 import { Loading } from '@element-plus/icons-vue';
 
 const props = defineProps({
+  embedded: { type: Boolean, default: false },
   targetLabel: { type: String, default: '' },
   installDir: { type: String, default: '' },
   version: { type: String, default: '' },

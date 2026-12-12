@@ -1,5 +1,5 @@
 <template>
-  <div class="step-card" v-loading="checkingReview">
+  <div :class="embedded ? 'review-section' : 'step-card'" v-loading="checkingReview">
     <div class="section-heading">
       <div>
         <h3>核对目标环境</h3>
@@ -197,131 +197,186 @@
             </el-table-column>
           </el-table>
           <el-alert
-            v-if="imageBlockedCount"
-            :title="`有 ${imageBlockedCount} 个镜像不能直接批量拉取，请按原因重新检查、更换交付包或使用离线镜像包。`"
+            v-if="imagePendingCount"
+            :title="`仍有 ${imagePendingCount} 个镜像未就绪，请从本机镜像或离线包上传并导入，或在下方手动拉取。`"
             type="warning"
             :closable="false"
             show-icon
           />
-          <div v-if="imagePendingCount" class="image-preparation">
-            <h4>准备待处理镜像</h4>
-            <p class="field-hint">{{ imageSummary }}</p>
-            <el-radio-group
-              :model-value="imageSource"
-              :disabled="busy"
-              aria-label="镜像来源"
-              @update:model-value="(value) => emit('update:image-source', value)"
-            >
-              <el-radio-button value="pull">从镜像仓库拉取</el-radio-button>
-              <el-radio-button v-if="isRemote" value="relay">本机拉取后传入</el-radio-button>
-              <el-radio-button value="offline">离线镜像包</el-radio-button>
-            </el-radio-group>
-            <p v-if="imageSource === 'pull'" class="field-hint">
-              在{{ isRemote ? '目标主机' : '本机' }}拉取镜像。公开镜像无需登录；私有镜像请选择对应镜像源。
-            </p>
-            <p v-else-if="imageSource === 'relay'" class="field-hint">
-              先在本机按目标架构拉取，再通过 SSH 传入目标机导入。适用于目标机无法访问镜像仓库的局域网环境。
-            </p>
-            <p v-else class="field-hint">
-              选择本机离线镜像包目录{{ isRemote ? '，仅传输待处理镜像对应的镜像包，随后在目标主机解压并导入。' : '（含 images/），将其中的镜像包导入本机。' }}
-            </p>
+          <div
+            v-if="localImageCandidates.length || loadingLocalImages || localImagesError"
+            class="image-preparation local-preparation"
+          >
+            <div class="preparation-head">
+              <div>
+                <h4>从本机镜像准备</h4>
+                <p class="field-hint">
+                  勾选本机已有镜像，先导出为离线包，再上传到{{ isRemote ? '目标主机' : '本机' }}导入。
+                  仅列出与待处理镜像标签一致的本机镜像。
+                </p>
+              </div>
+              <el-button
+                link
+                type="primary"
+                :loading="loadingLocalImages"
+                :disabled="busy"
+                @click="emit('refresh-local-images')"
+              >
+                刷新列表
+              </el-button>
+            </div>
             <el-alert
-              v-if="digestTransferNotice"
-              :title="digestTransferNotice"
+              v-if="localImagesError"
+              :title="localImagesError"
               type="warning"
               :closable="false"
               show-icon
-              class="digest-alert"
+              class="offline-alert"
             />
-            <div v-if="imageSource !== 'offline' && imagePullGroups.length" class="registry-groups">
-              <div v-for="group in imagePullGroups" :key="group.registry" class="registry-group">
-                <div class="registry-group-title">
-                  <span>{{ group.label }}</span>
-                  <span class="field-hint">{{ group.count }} 个镜像</span>
-                </div>
-                <el-select
-                  :model-value="group.sourceId"
-                  :disabled="busy"
-                  placeholder="使用已有登录状态"
-                  aria-label="登录镜像源"
-                  @update:model-value="(value) => emit('update:image-pull-source', {
-                    registry: group.registry,
-                    sourceId: value || ''
-                  })"
-                >
-                  <el-option label="使用已有登录状态" value="" />
-                  <el-option
-                    v-for="source in group.sources || []"
-                    :key="source.id"
-                    :label="`${source.name}（${source.address}）`"
-                    :value="source.id"
-                  />
-                </el-select>
-                <el-input
-                  v-if="group.hasUsername"
-                  :model-value="group.credential"
-                  :disabled="busy"
-                  type="password"
-                  show-password
-                  autocomplete="new-password"
-                  :placeholder="group.needsPassword ? '本次使用的密码或令牌' : '留空使用已保存的密码'"
-                  aria-label="镜像源密码"
-                  @update:model-value="(value) => emit('update:image-pull-credential', {
-                    registry: group.registry,
-                    credential: value
-                  })"
-                />
-                <p v-if="!(group.sources || []).length" class="field-hint">
-                  未找到匹配的镜像源。公开镜像可直接拉取；私有镜像请先在“设置 &gt; 镜像设置”中配置对应镜像源。
-                </p>
-                <p v-else-if="group.needsPassword" class="field-hint">
-                  请填写本次使用的密码或令牌，凭据只用于本次拉取。
-                </p>
-                <p v-else-if="group.hasUsername" class="field-hint">
-                  留空时使用该镜像源已保存的密码；填写后只用于本次拉取。
-                </p>
-                <p v-else class="field-hint">
-                  留空时使用当前 Docker 登录状态。
-                </p>
-              </div>
-            </div>
-            <p v-else-if="imageSource !== 'offline' && !pullableCount" class="field-hint">
-              当前没有可通过拉取修复的镜像，请改用离线镜像包或检查交付包。
-            </p>
-            <p v-if="imageSource !== 'offline' && imageRegistryLoadError" class="field-hint">
-              {{ imageRegistryLoadError }}；仍可按清单地址尝试公开拉取。
-            </p>
-            <div v-if="imageSource === 'offline'" class="input-row wrap offline-row">
-              <el-input
-                :model-value="imageMediaDir"
-                :disabled="busy"
-                :placeholder="bundleDir || '本机离线介质目录'"
-                aria-label="镜像介质目录"
-                @update:model-value="(value) => emit('update:image-media-dir', value)"
+            <el-table
+              v-if="localImageCandidates.length"
+              ref="localImageTableRef"
+              :data="localImageCandidates"
+              size="small"
+              row-key="reference"
+              max-height="240"
+              @selection-change="handleLocalSelection"
+            >
+              <el-table-column
+                type="selection"
+                width="44"
+                :selectable="localImageSelectable"
               />
-              <el-button :disabled="busy" @click="emit('pick-image-directory')">选择目录</el-button>
-            </div>
-            <div class="input-row wrap">
+              <el-table-column label="镜像" min-width="240">
+                <template #default="{ row }">
+                  <code>{{ row.reference }}</code>
+                </template>
+              </el-table-column>
+              <el-table-column label="架构" width="120">
+                <template #default="{ row }">{{ row.architecture || '未知' }}</template>
+              </el-table-column>
+              <el-table-column label="大小" width="110">
+                <template #default="{ row }">
+                  {{ row.sizeText || formatSize(row.sizeBytes) }}
+                </template>
+              </el-table-column>
+              <el-table-column label="状态" width="110">
+                <template #default="{ row }">
+                  <el-tag
+                    size="small"
+                    :type="localImageArchitectureMatches(row) ? 'success' : 'warning'"
+                    effect="plain"
+                  >
+                    {{ localImageArchitectureMatches(row) ? '可用' : '架构不匹配' }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+            </el-table>
+            <p v-else-if="!loadingLocalImages" class="field-hint">
+              本机没有与待处理镜像匹配的镜像。
+            </p>
+            <div v-if="localImageCandidates.length" class="input-row wrap offline-actions">
               <el-button
-                v-if="canPrepare"
                 type="primary"
                 :loading="importingImages"
-                :disabled="busy || !canPrepare"
-                @click="emit('prepare-images')"
+                :disabled="busy || !selectedLocalCount"
+                @click="emitLocalImport"
               >
-                {{ prepareButtonText }}
+                上传并导入
               </el-button>
+              <span v-if="selectedLocalCount" class="field-hint">
+                已选择 {{ selectedLocalCount }} 个本机镜像
+              </span>
+            </div>
+          </div>
+          <div v-if="imagePendingCount" class="image-preparation">
+            <div class="preparation-head">
+              <div>
+                <h4>从离线镜像包准备</h4>
+                <p class="field-hint">
+                  {{ imageSummary }} 勾选本机离线包后上传并导入{{ isRemote ? '目标主机' : '本机' }} Docker。
+                </p>
+              </div>
+              <el-button
+                link
+                type="primary"
+                :loading="loadingOfflinePackages"
+                :disabled="busy"
+                @click="emit('refresh-offline-packages')"
+              >
+                刷新列表
+              </el-button>
+            </div>
+            <p class="field-hint">离线包目录：{{ offlineDir || '设置中的离线包目录' }}</p>
+            <el-alert
+              v-if="offlineError"
+              :title="offlineError"
+              type="warning"
+              :closable="false"
+              show-icon
+              class="offline-alert"
+            />
+            <el-table
+              v-if="offlinePackages.length"
+              ref="offlineTableRef"
+              :data="offlinePackages"
+              size="small"
+              row-key="name"
+              max-height="280"
+              @selection-change="handleOfflineSelection"
+            >
+              <el-table-column type="selection" width="44" />
+              <el-table-column prop="name" label="离线包文件" min-width="220" />
+              <el-table-column label="对应镜像" min-width="260">
+                <template #default="{ row }">
+                  <code v-if="row.imageRefs?.length">{{ row.imageRefs.join('、') }}</code>
+                  <span v-else class="muted">未记录对应镜像</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="大小" width="110">
+                <template #default="{ row }">{{ formatSize(row.sizeBytes) }}</template>
+              </el-table-column>
+            </el-table>
+            <p v-else-if="!loadingOfflinePackages" class="field-hint">
+              离线包目录中没有文件，请先在「镜像与离线包」中导出镜像包。
+            </p>
+            <div class="input-row wrap offline-actions">
+              <el-button
+                type="primary"
+                :loading="importingImages"
+                :disabled="busy || !selectedOfflineCount"
+                @click="emitOfflineImport"
+              >
+                上传并导入
+              </el-button>
+              <span v-if="selectedOfflineCount" class="field-hint">
+                已选择 {{ selectedOfflineCount }} 个离线包
+              </span>
               <el-button :disabled="busy" @click="emit('recheck')">重新检查</el-button>
             </div>
-            <div v-if="imageSource === 'pull' && manualPullCommands.length" class="manual-pull">
+            <div v-if="manualPullCommands.length" class="manual-pull">
               <div class="manual-pull-head">
                 <h4>手动拉取</h4>
-                <el-button size="small" :disabled="busy" @click="copyManualPullCommands">
-                  复制指令
-                </el-button>
+                <div class="manual-pull-actions">
+                  <el-button
+                    size="small"
+                    :loading="openingTerminal"
+                    :disabled="busy"
+                    @click="openTerminal"
+                  >
+                    打开终端
+                  </el-button>
+                  <el-button size="small" :disabled="busy" @click="copyManualPullCommands">
+                    复制指令
+                  </el-button>
+                </div>
               </div>
               <p class="field-hint">
-                自动拉取仍失败时，请打开{{ isRemote ? '目标主机' : '本机' }}终端执行以下指令，完成后点击“重新检查”。
+                离线包无法使用时，可复制以下指令到{{ targetLabel }}终端执行，完成后点击「重新检查」。
+                所有指令都会带上目标平台。也可以在本机执行后，通过上方「从本机镜像准备」上传并导入。
+              </p>
+              <p v-if="hasDigestPull" class="field-hint">
+                带 @sha256 的镜像会按标签拉取目标平台版本；如果拉取后核对仍显示缺失，说明标签内容与交付包固定摘要不一致，需要重新生成制品。
               </p>
               <pre>{{ manualPullCommands.join('\n') }}</pre>
             </div>
@@ -337,6 +392,38 @@
             <p v-if="imageProgress?.message" class="field-hint">{{ imageProgress.message }}</p>
           </div>
         </el-tab-pane>
+        <el-tab-pane label="端口检查" name="ports">
+          <p class="field-hint tab-hint">
+            端口按交付包 Compose 清单的 ports 检查；当前部署自身占用的端口会在部署时释放。
+          </p>
+          <el-table :data="review.ports || []" size="small" empty-text="交付包没有发布固定宿主机端口">
+            <el-table-column prop="port" label="端口" width="90" />
+            <el-table-column label="协议" width="80">
+              <template #default="{ row }">{{ String(row.protocol || 'tcp').toUpperCase() }}</template>
+            </el-table-column>
+            <el-table-column prop="service" label="服务" min-width="150" />
+            <el-table-column label="状态" width="120">
+              <template #default="{ row }">
+                <el-tag size="small" :type="portStatusTone(row.status)">
+                  {{ portStatusLabel(row.status) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="占用者" min-width="170">
+              <template #default="{ row }">
+                <span v-if="row.occupant">{{ row.occupant }}</span>
+                <span v-else class="muted">无</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-alert
+            v-if="portConflictCount"
+            :title="`${portConflictCount} 个端口被其他容器或进程占用，部署前请确认。`"
+            type="warning"
+            :closable="false"
+            show-icon
+          />
+        </el-tab-pane>
       </el-tabs>
       <ConfigDiffDialog
         v-if="configDiffOpen"
@@ -351,7 +438,7 @@
         </li>
       </ul>
     </template>
-    <div class="step-footer">
+    <div v-if="!embedded" class="step-footer">
       <el-button :disabled="busy" @click="emit('previous')">上一步</el-button>
       <div class="footer-actions">
         <p v-if="imageNextBlockedReason" class="next-blocked" role="status">
@@ -371,6 +458,7 @@ import { computed, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { ArrowRight } from '@element-plus/icons-vue';
 import ConfigDiffDialog from './ConfigDiffDialog.vue';
+import { openSshTerminal } from '../../../api/tauri.js';
 import {
   artifactStatusLabel,
   artifactStatusTone,
@@ -394,17 +482,18 @@ const props = defineProps({
   reviewError: { type: String, default: '' },
   review: { type: Object, default: null },
   version: { type: String, default: '' },
-  bundleDir: { type: String, default: '' },
   isRemote: { type: Boolean, default: false },
-  imageMediaDir: { type: String, default: '' },
-  imageSource: { type: String, default: 'pull' },
-  imagePullGroups: { type: Array, default: () => [] },
+  terminalTarget: { type: Object, default: () => ({}) },
+  offlinePackages: { type: Array, default: () => [] },
+  offlineDir: { type: String, default: '' },
+  offlineError: { type: String, default: '' },
+  loadingOfflinePackages: { type: Boolean, default: false },
+  localImages: { type: Array, default: () => [] },
+  localImagesError: { type: String, default: '' },
+  loadingLocalImages: { type: Boolean, default: false },
   imageCounts: { type: Object, default: () => ({}) },
   imagePendingCount: { type: Number, default: 0 },
-  imageDigestRefs: { type: Array, default: () => [] },
-  imageBlockedCount: { type: Number, default: 0 },
   imageNextBlockedReason: { type: String, default: '' },
-  imageRegistryLoadError: { type: String, default: '' },
   imagePhase: { type: String, default: '' },
   imageProgress: { type: Object, default: null },
   imageDiagnostics: { type: String, default: '' },
@@ -416,12 +505,10 @@ const props = defineProps({
 const emit = defineEmits([
   'recheck',
   'update:review-tab',
-  'update:image-media-dir',
-  'update:image-source',
-  'update:image-pull-source',
-  'update:image-pull-credential',
-  'pick-image-directory',
-  'prepare-images',
+  'refresh-offline-packages',
+  'import-offline-packages',
+  'refresh-local-images',
+  'import-local-images',
   'previous',
   'next'
 ]);
@@ -429,17 +516,11 @@ const emit = defineEmits([
 const configDiffOpen = ref(false);
 const configDiffService = ref('');
 
+const offlineTableRef = ref(null);
+const selectedOfflineFiles = ref([]);
 const totalImageCount = computed(() => props.review?.images?.length || 0);
 const readyImageCount = computed(
   () => props.review?.images?.filter((image) => image.status === 'ready').length || 0
-);
-const pullableCount = computed(() =>
-  Math.max(0, Number(props.imagePendingCount) - Number(props.imageBlockedCount))
-);
-const transferableCount = computed(() =>
-  props.imageSource === 'offline'
-    ? Math.max(0, Number(props.imagePendingCount) - props.imageDigestRefs.length)
-    : pullableCount.value
 );
 const imageSummary = computed(() => {
   const counts = props.imageCounts || {};
@@ -450,11 +531,50 @@ const imageSummary = computed(() => {
   if (counts.invalid) parts.push(`地址无效 ${counts.invalid} 个`);
   return parts.length ? `${parts.join('，')}。` : '所需镜像均已具备。';
 });
-const digestTransferNotice = computed(() => {
-  if (props.imageSource !== 'offline') return '';
-  if (!props.imageDigestRefs.length) return '';
-  return `离线镜像包无法核对仓库摘要，请选择“${props.isRemote ? '本机拉取后传入' : '从镜像仓库拉取'}”处理以下镜像：${props.imageDigestRefs.join('、')}`;
+const portConflictCount = computed(
+  () =>
+    (props.review?.ports || []).filter((port) =>
+      ['docker', 'busy', 'unknown'].includes(port.status)
+    ).length
+);
+const portStatusLabel = (status) =>
+  ({
+    free: '空闲',
+    owned: '当前部署',
+    docker: '其他容器',
+    busy: '被进程占用',
+    unknown: '无法确认'
+  })[status] || '无法确认';
+const portStatusTone = (status) =>
+  ({
+    free: 'success',
+    owned: 'info',
+    docker: 'warning',
+    busy: 'warning',
+    unknown: 'info'
+  })[status] || 'info';
+const selectedOfflineCount = computed(() => selectedOfflineFiles.value.length);
+const localImageTableRef = ref(null);
+const selectedLocalReferences = ref([]);
+const imageKey = (reference) => String(reference || '').split('@')[0].trim();
+const targetPlatform = computed(() => props.review?.targetPlatform || '');
+const localImageArchitectureMatches = (image) =>
+  !targetPlatform.value || !image.architecture || image.architecture === targetPlatform.value;
+const localImageCandidates = computed(() => {
+  const pending = new Set(
+    (props.review?.images || [])
+      .filter((image) => image.status !== 'ready')
+      .map((image) => imageKey(image.imageRef))
+  );
+  return (props.localImages || [])
+    .filter((image) => image.exportable && pending.has(imageKey(image.reference)))
+    .sort(
+      (left, right) =>
+        Number(localImageArchitectureMatches(right)) -
+        Number(localImageArchitectureMatches(left))
+    );
 });
+const selectedLocalCount = computed(() => selectedLocalReferences.value.length);
 const artifactProblemCount = computed(() => {
   if (!props.review?.hasDeployment) return 0;
   return (props.review.artifacts || []).filter((artifact) => artifact.status !== 'present').length;
@@ -473,25 +593,72 @@ const artifactHint = computed(() => {
     ? '这里显示目标机上实际存在的制品文件；下一步会部署完整版本，全部受管文件以交付包为准。'
     : '首次部署会在下一步把这些制品文件写入目标目录。';
 });
-const prepareButtonText = computed(() => {
-  if (props.imageSource === 'pull') return `拉取 ${pullableCount.value} 个镜像`;
-  if (props.imageSource === 'relay') return '本机拉取并传入';
-  return props.isRemote ? '传输并导入镜像' : '导入镜像并比对';
-});
+const manualPullImages = computed(() => pullableImages(props.review?.images || []));
 const manualPullCommands = computed(() =>
-  pullableImages(props.review?.images || []).map((image) => {
+  manualPullImages.value.map((image) => {
     const platform = image.targetPlatform || props.review?.targetPlatform;
-    return image.status === 'platform_mismatch' && platform
-      ? `docker pull --platform ${platform} ${image.imageRef}`
-      : `docker pull ${image.imageRef}`;
+    const reference = String(image.imageRef || '').split('@')[0].trim() || image.imageRef;
+    return platform
+      ? `docker pull --platform ${platform} ${reference}`
+      : `docker pull ${reference}`;
   })
 );
-const canPrepare = computed(
-  () =>
-    props.imagePendingCount > 0 &&
-    (props.imageSource === 'pull' ? pullableCount.value > 0 : transferableCount.value > 0) &&
-    (props.imageSource !== 'relay' || props.isRemote)
+const hasDigestPull = computed(() =>
+  manualPullImages.value.some((image) => String(image.imageRef || '').includes('@sha256:'))
 );
+
+function handleOfflineSelection(rows) {
+  selectedOfflineFiles.value = (rows || []).map((row) => row.name).filter(Boolean);
+}
+
+function emitOfflineImport() {
+  if (!selectedOfflineFiles.value.length) return;
+  emit('import-offline-packages', [...selectedOfflineFiles.value]);
+}
+
+function localImageSelectable(image) {
+  return image.exportable && localImageArchitectureMatches(image);
+}
+
+function handleLocalSelection(rows) {
+  selectedLocalReferences.value = (rows || []).map((row) => row.reference).filter(Boolean);
+}
+
+function emitLocalImport() {
+  if (!selectedLocalReferences.value.length) return;
+  emit('import-local-images', [...selectedLocalReferences.value]);
+}
+
+watch(
+  () => props.imageResult,
+  (value) => {
+    if (!value) return;
+    selectedOfflineFiles.value = [];
+    selectedLocalReferences.value = [];
+    offlineTableRef.value?.clearSelection?.();
+    localImageTableRef.value?.clearSelection?.();
+  }
+);
+
+const openingTerminal = ref(false);
+
+async function openTerminal() {
+  if (openingTerminal.value) return;
+  openingTerminal.value = true;
+  try {
+    const target = props.terminalTarget || {};
+    await openSshTerminal(
+      target.host || '',
+      Number(target.port) || 22,
+      target.user || '',
+      target.keyPath || null
+    );
+  } catch (error) {
+    ElMessage.error(safeText(error?.message || error) || '打开终端失败，请手动打开终端');
+  } finally {
+    openingTerminal.value = false;
+  }
+}
 
 async function copyManualPullCommands() {
   try {
@@ -620,6 +787,18 @@ h4 {
   color: var(--text-secondary);
   font-size: 12.5px;
 }
+.preparation-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.preparation-head .field-hint {
+  margin: 0;
+}
+.offline-alert {
+  margin: 12px 0;
+}
 .image-preparation {
   padding: 18px 20px;
   background: var(--panel-subtle);
@@ -697,6 +876,11 @@ h4 {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+.manual-pull-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .manual-pull pre {
   margin: 10px 0 0;

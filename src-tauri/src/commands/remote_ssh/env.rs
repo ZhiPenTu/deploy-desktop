@@ -91,17 +91,6 @@ else
   echo "DOCKER_RUNNING=no"
   echo "DOCKER_PERMISSION=unknown"
 fi
-for p in 80 8000 8001 18080 12881 6390 9092 20000; do
-  if command -v ss >/dev/null 2>&1; then
-    if ss -H -ltnu 2>/dev/null | awk '{print $5}' | grep -q ":$p$"; then
-      echo "PORT_${p}=busy"
-    else
-      echo "PORT_${p}=free"
-    fi
-  else
-    echo "PORT_${p}=unknown"
-  fi
-done
 "#;
 
     let output = run_ssh_script(&host, port, &user, key.as_deref(), script)?;
@@ -122,7 +111,6 @@ done
     let mut compose_version = None;
     let mut docker_running = false;
     let mut docker_permission_denied = false;
-    let mut port_states = std::collections::HashMap::new();
     let mut issues = Vec::new();
 
     for line in raw.lines() {
@@ -154,11 +142,7 @@ done
             }
             "DOCKER_RUNNING" => docker_running = value.trim() == "yes",
             "DOCKER_PERMISSION" => docker_permission_denied = value.trim() == "denied",
-            _ => {
-                if let Some(port) = key.strip_prefix("PORT_") {
-                    port_states.insert(port.to_string(), value.trim().to_string());
-                }
-            }
+            _ => {}
         }
     }
 
@@ -196,30 +180,6 @@ done
         ));
     }
 
-    let core_ports = crate::commands::profile::deployment_profile().port_definitions();
-    let mut ports = Vec::new();
-    for (port, protocol, service) in core_ports {
-        let state = port_states
-            .get(&port.to_string())
-            .map(String::as_str)
-            .unwrap_or("unknown");
-        let available = state != "busy";
-        if state == "busy" {
-            issues.push(format!("{} 端口 {} 已被占用", protocol, port));
-        }
-        ports.push(RemotePortStatus {
-            port,
-            protocol: protocol.to_string(),
-            service: service.to_string(),
-            available,
-            occupying_process: if state == "busy" {
-                Some("远程主机端口监听中".to_string())
-            } else {
-                None
-            },
-        });
-    }
-
     let is_ready = docker_installed && docker_running && compose_installed;
 
     Ok(RemoteEnvResult {
@@ -236,7 +196,7 @@ done
         docker_running,
         compose_installed,
         compose_version,
-        ports,
+        ports: Vec::new(),
         is_ready,
         raw_output: raw,
         issues,

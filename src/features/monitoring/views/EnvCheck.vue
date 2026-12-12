@@ -137,7 +137,7 @@
             一键安装 Docker 与 Compose
           </el-button>
           <el-button link type="primary" @click="$emit('go-packages')">
-            打开离线包下载
+            打开 Docker 环境离线包
           </el-button>
         </div>
         <div v-if="autoInstalling || autoInstallMessage" class="install-progress">
@@ -153,41 +153,6 @@
           </li>
         </ul>
       </div>
-    </div>
-
-    <div class="section-card card-surface" v-if="env">
-      <div class="card-title-bar">
-        <h3>核心端口状态</h3>
-        <span class="hint">排查端口冲突与现有服务绑定</span>
-      </div>
-
-      <el-table :data="env.ports" stripe border size="small">
-        <el-table-column prop="port" label="端口号" width="100" />
-        <el-table-column prop="protocol" label="协议" width="90">
-          <template #default="{ row }">
-            <el-tag :type="row.protocol === 'UDP' ? 'warning' : 'info'" size="small">
-              {{ row.protocol }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="service" label="服务名称与职责" />
-        <el-table-column label="可用状态" width="130">
-          <template #default="{ row }">
-            <el-tag :type="row.available ? 'success' : 'danger'" size="small">
-              <span class="tag-with-icon">
-                <el-icon><CircleCheck v-if="row.available" /><CircleClose v-else /></el-icon>
-                {{ row.available ? '端口空闲' : '已占用' }}
-              </span>
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="occupying_process" label="占用来源 / 进程">
-          <template #default="{ row }">
-            <span v-if="row.occupying_process">{{ row.occupying_process }}</span>
-            <span v-else class="text-muted">无</span>
-          </template>
-        </el-table-column>
-      </el-table>
     </div>
 
     <div class="section-card card-surface" v-if="env && env.issues.length > 0">
@@ -207,8 +172,6 @@
 <script setup>
 import { ref, computed, onScopeDispose, watch } from 'vue';
 import {
-  CircleCheck,
-  CircleClose,
   Cpu,
   FolderOpened,
   Monitor,
@@ -268,8 +231,8 @@ const targetText = computed(() => (
 ));
 const targetSummary = computed(() => (
   props.host
-    ? `检查「${props.host.name}」的硬件指标、Docker 守护进程及关键通信端口状态`
-    : '选择主机后检查其硬件指标、Docker 守护进程及关键通信端口状态'
+    ? `检查「${props.host.name}」的硬件指标与 Docker 守护进程状态`
+    : '选择主机后检查其硬件指标与 Docker 守护进程状态'
 ));
 
 const fetchEnv = async () => {

@@ -8,6 +8,7 @@ const dockerImages = [
     reference: `registry.example.com/demo/api@sha256:${'a'.repeat(64)}`,
     id: `sha256:${'b'.repeat(64)}`,
     sizeBytes: 209_715_200,
+    architecture: 'linux/amd64',
     exportable: true,
     createdText: '2026-10-01 10:00:00'
   },
@@ -15,6 +16,7 @@ const dockerImages = [
     reference: 'demo/worker:latest',
     id: `sha256:${'c'.repeat(64)}`,
     sizeBytes: 1_048_576,
+    architecture: 'linux/arm64',
     exportable: false,
     createdText: ''
   }
@@ -86,6 +88,7 @@ test('有数据时展示数量与选择状态，刷新后清空选择', async ({
   await expect(imagesPanel.locator('.el-table__row')).toHaveCount(2);
   await expect(imagesPanel.locator('.card-title-bar .hint')).toHaveText('2 个镜像 · 共 201.0 MB');
   await expect(imagesPanel.locator('.el-table__row').first()).toContainText('可导出');
+  await expect(imagesPanel.locator('.el-table__row').first()).toContainText('linux/amd64');
   await expect(imagesPanel.locator('.el-table__row').first()).toContainText('2026-10-01 10:00');
   await expect(imagesPanel.locator('.el-table__row').first()).not.toContainText('10:00:00');
   await expect(imagesPanel.locator('.el-table__row').nth(1)).toContainText('仅可删除');

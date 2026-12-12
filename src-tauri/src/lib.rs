@@ -69,6 +69,7 @@ pub fn run() {
             test_ssh_connection,
             setup_remote_ssh_key,
             check_remote_env,
+            open_ssh_terminal,
             install_remote_docker_engine,
             load_remote_images,
             remote_docker_compose_action,

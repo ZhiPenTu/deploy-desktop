@@ -42,6 +42,7 @@ pub struct LocalDockerImage {
     pub digest: String,
     pub size_bytes: u64,
     pub size_text: String,
+    pub architecture: String,
     pub created_text: String,
     pub exportable: bool,
 }
@@ -151,7 +152,55 @@ pub(crate) fn list_local_docker_images_blocking() -> Result<Vec<LocalDockerImage
             images.push(image);
         }
     }
+
+    let ids: Vec<String> = images.iter().map(|image| image.id.clone()).collect();
+    let architectures = docker_image_architectures(&ids);
+    for image in &mut images {
+        image.architecture = architectures.get(&image.id).cloned().unwrap_or_default();
+    }
     Ok(images)
+}
+
+/// 读取镜像所属的平台架构；属于补充信息，查询失败时不影响镜像列表。
+fn docker_image_architectures(ids: &[String]) -> HashMap<String, String> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let mut command = super::docker_setup::docker_command();
+    command.args([
+        "image",
+        "inspect",
+        "--format",
+        "{{.Id}}\t{{.Os}}/{{.Architecture}}",
+    ]);
+    command.args(ids);
+    let Ok(output) = command.output() else {
+        return HashMap::new();
+    };
+    if !output.status.success() {
+        return HashMap::new();
+    }
+    parse_docker_image_architectures(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_docker_image_architectures(output: &str) -> HashMap<String, String> {
+    let mut architectures = HashMap::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((id, platform)) = line.split_once('\t') else {
+            continue;
+        };
+        let id = id.trim();
+        let platform = platform.trim();
+        if id.is_empty() || platform.is_empty() || platform == "/" {
+            continue;
+        }
+        architectures.insert(id.to_string(), platform.to_string());
+    }
+    architectures
 }
 
 fn parse_docker_image_line(line: &str) -> Option<LocalDockerImage> {
@@ -203,6 +252,7 @@ fn parse_docker_image_line(line: &str) -> Option<LocalDockerImage> {
         digest,
         size_bytes: parse_docker_size(&size_text),
         size_text,
+        architecture: String::new(),
         created_text,
         exportable: !untagged,
     })
@@ -1457,6 +1507,19 @@ mod tests {
         assert_eq!(untagged.reference, "sha256:deadbeef");
         assert!(!untagged.exportable);
         assert_eq!(untagged.size_text, "12MB");
+    }
+
+    #[test]
+    fn docker_image_architectures_are_parsed() {
+        let parsed = parse_docker_image_architectures(
+            "sha256:ca1a\tlinux/amd64\nsha256:deadbeef\tlinux/arm64\nbroken\n",
+        );
+        assert_eq!(parsed.get("sha256:ca1a").map(String::as_str), Some("linux/amd64"));
+        assert_eq!(
+            parsed.get("sha256:deadbeef").map(String::as_str),
+            Some("linux/arm64")
+        );
+        assert_eq!(parsed.len(), 2);
     }
 
     #[test]

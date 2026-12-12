@@ -1785,6 +1785,17 @@ fn resolve_stored_effective_compose(
     }
 }
 
+fn image_lookup_candidates(reference: &str, identity: &str) -> Vec<String> {
+    let mut candidates = vec![identity.to_string()];
+    if let Some((base, _)) = reference.split_once('@') {
+        let base = base.trim();
+        if !base.is_empty() && !candidates.iter().any(|item| item == base) {
+            candidates.push(base.to_string());
+        }
+    }
+    candidates
+}
+
 fn remote_preflight_resources(
     host: &str,
     port: u16,
@@ -1811,10 +1822,22 @@ fn remote_preflight_resources(
         .iter()
         .enumerate()
         .map(|(index, reference)| {
-            format!(
-                "if docker image inspect --format 'NEW_IMAGE|{index}|{{{{.Id}}}}|{{{{.Os}}}}/{{{{.Architecture}}}}' -- {reference} 2>/dev/null; then :; else echo '缺少新版本镜像 {reference}' >&2; exit 4; fi",
-                reference = shell_quote(&identity(reference))
-            )
+            let target = identity(reference);
+            let mut checks = String::new();
+            for (attempt, candidate) in image_lookup_candidates(reference, &target)
+                .iter()
+                .enumerate()
+            {
+                let keyword = if attempt == 0 { "if" } else { "elif" };
+                checks.push_str(&format!(
+                    "{keyword} docker image inspect --format 'NEW_IMAGE|{index}|{{{{.Id}}}}|{{{{.Os}}}}/{{{{.Architecture}}}}' -- {candidate} 2>/dev/null; then :;\n",
+                    candidate = shell_quote(candidate)
+                ));
+            }
+            checks.push_str(&format!(
+                "else echo '缺少新版本镜像 {reference}' >&2; exit 4; fi"
+            ));
+            checks
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -1829,10 +1852,22 @@ fn remote_preflight_resources(
                 })
                 .map(|(_, image_id)| image_id.clone())
                 .unwrap_or_else(|| identity(reference));
-            format!(
-                "if ! docker image inspect --format 'OLD_IMAGE|{index}|{{{{.Id}}}}|{{{{.Os}}}}/{{{{.Architecture}}}}' -- {reference} 2>/dev/null; then echo '缺少上一版本镜像 {reference}' >&2; exit 5; fi",
-                reference = shell_quote(&target)
-            )
+            let mut candidates = image_lookup_candidates(reference, &target);
+            if !candidates.iter().any(|candidate| candidate == reference) {
+                candidates.push(reference.clone());
+            }
+            let mut checks = String::new();
+            for (attempt, candidate) in candidates.iter().enumerate() {
+                let keyword = if attempt == 0 { "if" } else { "elif" };
+                checks.push_str(&format!(
+                    "{keyword} docker image inspect --format 'OLD_IMAGE|{index}|{{{{.Id}}}}|{{{{.Os}}}}/{{{{.Architecture}}}}' -- {candidate} 2>/dev/null; then :;\n",
+                    candidate = shell_quote(candidate)
+                ));
+            }
+            checks.push_str(&format!(
+                "else echo '缺少上一版本镜像 {reference}' >&2; exit 5; fi"
+            ));
+            checks
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -1853,25 +1888,44 @@ echo "VOLUME|{index}|$exists|0"
                     index = index
                 );
             }
+            let target = identity(&volume.image);
+            let mut resolve = String::new();
+            for (attempt, candidate) in image_lookup_candidates(&volume.image, &target)
+                .iter()
+                .enumerate()
+            {
+                let keyword = if attempt == 0 { "if" } else { "elif" };
+                resolve.push_str(&format!(
+                    "{keyword} backup_image=$(docker image inspect --format '{{{{.Id}}}}' -- {} 2>/dev/null); then :;\n",
+                    shell_quote(candidate)
+                ));
+            }
+            resolve.push_str("fi\n");
             format!(
-                r#"if docker volume inspect -- {actual} >/dev/null 2>&1; then
+                r#"{resolve}if [ -z "$backup_image" ]; then
+  echo "数据卷备份镜像 {reference} 不可用，请先在目标机准备该镜像" >&2
+  exit 6
+fi
+if docker volume inspect -- {actual} >/dev/null 2>&1; then
   exists=yes
   owner=$(docker volume inspect --format '{{{{index .Labels "com.docker.compose.project"}}}}|{{{{index .Labels "com.docker.compose.volume"}}}}' -- {actual})
   [ "$owner" = {owner} ] || {{ echo '数据卷 Compose 归属标签不一致，已阻止部署' >&2; exit 6; }}
-  bytes=$(docker run --rm --network none -v {actual}:/data:ro --entrypoint /bin/sh {image} -c "du -sk /data 2>/dev/null | awk '{{print \$1}}'" 2>/dev/null | tr -d '\r')
+  bytes=$(docker run --rm --network none -v {actual}:/data:ro --entrypoint /bin/sh "$backup_image" -c "du -sk /data 2>/dev/null | awk '{{print \$1}}'" 2>/dev/null | tr -d '\r')
   bytes=$(( ${{bytes:-0}} * 1024 ))
 else
   exists=no
   bytes=0
 fi
-if ! docker run --rm --network none --entrypoint /bin/sh {image} -c 'command -v tar >/dev/null && command -v gzip >/dev/null' >/dev/null 2>&1; then
-  echo '备份镜像 {image} 缺少 tar 或 gzip' >&2
+if ! docker run --rm --network none --entrypoint /bin/sh "$backup_image" -c 'command -v tar >/dev/null && command -v gzip >/dev/null' >/dev/null 2>&1; then
+  echo "备份镜像 {reference} 缺少 tar 或 gzip" >&2
   exit 6
 fi
 echo "VOLUME|{index}|$exists|$bytes"
+echo "BACKUP_IMAGE|{index}|$backup_image"
 "#,
+                resolve = resolve,
+                reference = &volume.image,
                 actual = shell_quote(&volume.actual),
-                image = shell_quote(&identity(&volume.image)),
                 owner = shell_quote(&format!("{project_name}|{}", volume.logical)),
                 index = index
             )
@@ -1969,6 +2023,20 @@ echo "FREE_KB=$(df -Pk "$SPACE_PATH" | awk 'NR==2{{print $4}}')"
                 .unwrap_or_else(|| identity(&volume.image));
         }
     }
+    for line in raw.lines().filter(|line| line.starts_with("BACKUP_IMAGE|")) {
+        let parts: Vec<&str> = line.splitn(3, '|').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let index = parts[1].parse::<usize>().unwrap_or(usize::MAX);
+        let image_id = parts[2].trim();
+        if !crate::commands::deployment_image_bindings::valid_image_id(image_id) {
+            continue;
+        }
+        if let Some(volume) = checked_volumes.get_mut(index) {
+            volume.image = image_id.to_string();
+        }
+    }
     Ok(RemoteResources {
         free_kb,
         new_images,
@@ -2009,10 +2077,22 @@ fn pin_recorded_old_images(
                 image.reference
             ));
         }
-        checks.push(format!(
-            "value=$(docker image inspect --format '{{{{.Id}}}}|{{{{.Os}}}}/{{{{.Architecture}}}}' -- {id} 2>/dev/null) || {{ echo '上一版本镜像已不存在' >&2; exit 5; }}\nprintf 'RECORDED_OLD|{index}|%s\\n' \"$value\"",
-            id = shell_quote(&recorded.image_id)
+        let mut candidates = image_lookup_candidates(&image.reference, &recorded.image_id);
+        if !candidates.iter().any(|candidate| candidate == &image.reference) {
+            candidates.push(image.reference.clone());
+        }
+        let mut block = String::new();
+        for (attempt, candidate) in candidates.iter().enumerate() {
+            let keyword = if attempt == 0 { "if" } else { "elif" };
+            block.push_str(&format!(
+                "{keyword} value=$(docker image inspect --format '{{{{.Id}}}}|{{{{.Os}}}}/{{{{.Architecture}}}}' -- {candidate} 2>/dev/null); then :;\n",
+                candidate = shell_quote(candidate)
+            ));
+        }
+        block.push_str(&format!(
+            "fi\n[ -n \"$value\" ] || {{ echo '上一版本镜像已不存在' >&2; exit 5; }}\nprintf 'RECORDED_OLD|{index}|%s\\n' \"$value\""
         ));
+        checks.push(block);
     }
     if checks.is_empty() {
         return Ok(updated);
@@ -2646,7 +2726,27 @@ fn progress(window: &tauri::Window, step: &str, percent: usize, status: &str, me
 
 #[cfg(test)]
 mod tests {
-    use super::{is_terminal_transaction, resolve_stored_effective_compose};
+    use super::{image_lookup_candidates, is_terminal_transaction, resolve_stored_effective_compose};
+
+    #[test]
+    fn digest_reference_falls_back_to_its_tag() {
+        let reference = format!("bellsoft/liberica-openjdk-rocky:21-cds@sha256:{}", "a".repeat(64));
+        assert_eq!(
+            image_lookup_candidates(&reference, &reference),
+            vec![
+                reference.clone(),
+                "bellsoft/liberica-openjdk-rocky:21-cds".to_string()
+            ]
+        );
+        assert_eq!(
+            image_lookup_candidates("demo/app:1.0", "demo/app:1.0"),
+            vec!["demo/app:1.0".to_string()]
+        );
+        assert_eq!(
+            image_lookup_candidates(&reference, "sha256:abcdef"),
+            vec!["sha256:abcdef".to_string(), "bellsoft/liberica-openjdk-rocky:21-cds".to_string()]
+        );
+    }
 
     #[test]
     fn stored_effective_compose_must_exist() {

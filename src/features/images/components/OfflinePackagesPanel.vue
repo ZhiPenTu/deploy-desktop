@@ -22,6 +22,19 @@
       >
         导入到本机 Docker
       </el-button>
+      <el-tooltip :disabled="hosts.length > 0" content="请先在主机管理中添加远程主机" placement="top">
+        <span class="button-wrap">
+          <el-button
+            type="success"
+            plain
+            :disabled="!selectedCount || busy || !hosts.length"
+            :loading="uploading"
+            @click="emit('upload-import')"
+          >
+            上传并导入
+          </el-button>
+        </span>
+      </el-tooltip>
       <el-button
         type="danger"
         plain
@@ -90,8 +103,10 @@ const props = defineProps({
   loading: Boolean,
   error: { type: String, default: '' },
   selectedCount: { type: Number, default: 0 },
+  hosts: { type: Array, default: () => [] },
   busy: Boolean,
   importing: Boolean,
+  uploading: Boolean,
   deleting: Boolean,
   configuredDir: { type: String, default: '' }
 });
@@ -99,6 +114,7 @@ const props = defineProps({
 const emit = defineEmits([
   'refresh',
   'import-selected',
+  'upload-import',
   'delete-selected',
   'edit-directory',
   'go-images',
@@ -177,6 +193,10 @@ defineExpose({
   font-size: 12px;
   color: var(--text-secondary);
   margin-right: 4px;
+}
+
+.button-wrap {
+  display: inline-flex;
 }
 
 .dir-label {

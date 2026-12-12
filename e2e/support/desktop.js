@@ -289,6 +289,12 @@ export async function useDesktopBackend(
           case 'inspect_remote_image_bundle':
             if (!state.remoteImageBundle) throw '当前操作暂不可用，请在桌面应用中重试。';
             return structuredClone(state.remoteImageBundle);
+          case 'upload_remote_image_bundle':
+            return args.files.map((name) => `${name} 上传完成`);
+          case 'import_remote_image_bundle':
+            return args.files.map((name) => `${name}: Loaded image`);
+          case 'remove_remote_image_files':
+            return `已删除目标机镜像包: ${args.files.join('、')}`;
           case 'prepare_local_artifact_bundle':
             if (!state.preparedBundle) throw '当前操作暂不可用，请在桌面应用中重试。';
             return { ...state.preparedBundle };
@@ -424,6 +430,24 @@ export async function useDesktopBackend(
             return { offlineDir: state.offlineDir };
           case 'list_local_docker_images':
             return state.images.map((item) => ({ ...item }));
+          case 'download_docker_offline_package':
+            return null;
+          case 'export_local_docker_images':
+            return args.references.map((reference) => {
+              const name = `${reference.replace(/[^a-zA-Z0-9_.-]+/g, '_')}.tar`;
+              return {
+                reference,
+                fileName: name,
+                path: `${state.offlineDir}/${name}`,
+                sizeBytes: 1024,
+                success: true,
+                message: '已导出'
+              };
+            });
+          case 'open_local_directory':
+            return null;
+          case 'open_ssh_terminal':
+            return null;
           case 'scan_offline_packages':
             return {
               offlineDir: state.offlineDir,

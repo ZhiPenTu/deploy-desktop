@@ -65,21 +65,6 @@ pub(crate) fn check_local_env_blocking(target_dir: Option<String>) -> Result<Loc
         check_docker_status();
     let (compose_installed, compose_version) = check_docker_compose_status();
 
-    // 检测核心端口占用情况
-    let mut ports = Vec::new();
-    let core_ports = super::profile::deployment_profile().port_definitions();
-
-    for (p, proto, svc) in core_ports {
-        let (avail, occupant) = check_port_availability(p, &proto);
-        ports.push(PortStatus {
-            port: p,
-            protocol: proto.to_string(),
-            service: svc.to_string(),
-            available: avail,
-            occupying_process: occupant,
-        });
-    }
-
     let mut issues = Vec::new();
     if !docker_installed {
         issues.push("未检测到 Docker 运行环境 (需执行离线安装 Docker)".to_string());
@@ -105,14 +90,6 @@ pub(crate) fn check_local_env_blocking(target_dir: Option<String>) -> Result<Loc
         issues.push(format!("目标挂载分区磁盘剩余空间仅 {:.1}GB, 建议预留 30GB 以上", disk_available_gb));
     }
 
-    for p in &ports {
-        if !p.available {
-            // 如果是被自身的容器占用，给出提示而不是致命错误
-            let occ = p.occupying_process.as_deref().unwrap_or("未知进程");
-            issues.push(format!("{} 端口 {} 已被占用 ({})", p.protocol, p.port, occ));
-        }
-    }
-
     let is_ready = docker_installed && docker_running && compose_installed;
     if is_ready {
         log::info!(
@@ -121,7 +98,7 @@ pub(crate) fn check_local_env_blocking(target_dir: Option<String>) -> Result<Loc
             os_release,
             docker_version.as_deref().unwrap_or("未安装"),
             compose_version.as_deref().unwrap_or("未安装"),
-            ports.len(),
+            0,
             issues.len()
         );
     } else {
@@ -148,7 +125,7 @@ pub(crate) fn check_local_env_blocking(target_dir: Option<String>) -> Result<Loc
         docker_running,
         compose_installed,
         compose_version,
-        ports,
+        ports: Vec::new(),
         is_ready,
         issues,
     })
@@ -257,7 +234,7 @@ fn check_docker_compose_status() -> (bool, Option<String>) {
     (false, None)
 }
 
-fn check_port_availability(port: u16, proto: &str) -> (bool, Option<String>) {
+pub(crate) fn check_port_availability(port: u16, proto: &str) -> (bool, Option<String>) {
     if proto == "TCP" {
         match TcpListener::bind(("0.0.0.0", port)) {
             Ok(_) => (true, None),

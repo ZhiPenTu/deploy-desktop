@@ -90,83 +90,87 @@
     </div>
 
     <div v-if="activeStep === 4" class="deploy-step">
-      <div class="review-summary">
-        <div class="review-summary-main">
-          <strong>{{ reviewSummaryTitle }}</strong>
-          <span class="field-hint">{{ reviewSummaryDetail }}</span>
-          <span v-if="imageResult" class="review-result">{{ imageResult }}</span>
+      <div class="step-card deploy-card">
+        <div class="review-summary deploy-summary">
+          <div class="review-summary-main">
+            <strong>{{ reviewSummaryTitle }}</strong>
+            <span class="field-hint">{{ reviewSummaryDetail }}</span>
+            <span v-if="imageResult" class="review-result">{{ imageResult }}</span>
+          </div>
+          <el-tag v-if="review?.ready" type="success">可以部署</el-tag>
+          <el-tag v-else-if="review" type="warning">需要处理</el-tag>
+          <el-button v-if="!reviewBlocked" link @click="reviewExpanded = !reviewExpanded">
+            {{ reviewExpanded ? '收起详情' : '展开详情' }}
+          </el-button>
         </div>
-        <el-tag v-if="review?.ready" type="success">可以部署</el-tag>
-        <el-tag v-else-if="review" type="warning">需要处理</el-tag>
-        <el-button v-if="!reviewBlocked" link @click="reviewExpanded = !reviewExpanded">
-          {{ reviewExpanded ? '收起详情' : '展开详情' }}
-        </el-button>
+        <ReviewStep
+          v-if="reviewVisible"
+          embedded
+          :target-label="targetLabel"
+          :checking-review="checkingReview"
+          :busy="busy"
+          :review-error="reviewError"
+          :review="review"
+          :version="preparedBundle?.version || ''"
+          :is-remote="isRemote"
+          :terminal-target="terminalTarget"
+          :offline-packages="offlinePackages"
+          :offline-dir="offlineDir"
+          :offline-error="offlineError"
+          :loading-offline-packages="loadingOfflinePackages"
+          :local-images="localImages"
+          :local-images-error="localImagesError"
+          :loading-local-images="loadingLocalImages"
+          :image-counts="imageCounts"
+          :image-pending-count="imagePending.length"
+          :image-next-blocked-reason="imageNextBlockedReason"
+          :image-phase="imagePhase"
+          :image-progress="imageProgress"
+          :image-diagnostics="imageDiagnostics"
+          :image-result="imageResult"
+          :importing-images="importingImages"
+          :review-tab="reviewTab"
+          @recheck="loadReview"
+          @refresh-offline-packages="loadOfflinePackages"
+          @import-offline-packages="importOfflinePackages"
+          @refresh-local-images="loadLocalImages"
+          @import-local-images="importLocalImages"
+          @update:review-tab="reviewTab = $event"
+          @next="reviewExpanded = false"
+        />
+        <div v-if="reviewVisible" class="deploy-divider"></div>
+        <ExecuteStep
+          embedded
+          :target-label="targetLabel"
+          :install-dir="config.installDir"
+          :version="preparedBundle?.version || ''"
+          :plan="bundlePlan"
+          :review="review"
+          :transaction="transaction"
+          :busy="busy"
+          :can-execute="canExecute"
+          :artifact-selection-issue="artifactSelectionIssue"
+          :preflighting="preflighting"
+          :preflight-passed="preflightPassed"
+          :preflight-message="preflightMessage"
+          :project-change="projectChange"
+          :executing="executing"
+          :recovering-transaction="recoveringTransaction"
+          :phase="phase"
+          :operation-error="operationError"
+          :progress-percent="progressPercent"
+          :progress-step="progressStep"
+          :progress-message="progressMessage"
+          :elapsed-text="elapsedText"
+          :result="result"
+          :diagnostics="diagnostics"
+          @previous="previousStep"
+          @preflight="runPreflight"
+          @execute="executeDeployment"
+          @recover="restorePreviousVersion"
+          @go-dashboard="emit('go-dashboard')"
+        />
       </div>
-      <ReviewStep
-        v-if="reviewVisible"
-        embedded
-        :target-label="targetLabel"
-        :checking-review="checkingReview"
-        :busy="busy"
-        :review-error="reviewError"
-        :review="review"
-        :version="preparedBundle?.version || ''"
-        :bundle-dir="preparedBundle?.dir || ''"
-        :is-remote="isRemote"
-        :image-media-dir="imageMediaDir"
-        v-model:image-source="imageSource"
-        :image-pull-groups="imagePullGroups"
-        :image-counts="imageCounts"
-        :image-pending-count="imagePending.length"
-        :image-digest-refs="pendingDigestImages.map((image) => image.imageRef)"
-        :image-blocked-count="imageBlockedCount"
-        :image-next-blocked-reason="imageNextBlockedReason"
-        :image-registry-load-error="imageRegistryLoadError"
-        :image-phase="imagePhase"
-        :image-progress="imageProgress"
-        :image-diagnostics="imageDiagnostics"
-        :image-result="imageResult"
-        :importing-images="importingImages"
-        :review-tab="reviewTab"
-        @recheck="loadReview"
-        @update:review-tab="reviewTab = $event"
-        @update:image-media-dir="imageMediaDir = $event"
-        @update:image-pull-source="setImagePullSelection($event.registry, { sourceId: $event.sourceId })"
-        @update:image-pull-credential="setImagePullSelection($event.registry, { credential: $event.credential })"
-        @pick-image-directory="pickImageDirectory"
-        @prepare-images="prepareImages"
-        @next="reviewExpanded = false"
-      />
-      <ExecuteStep
-        :target-label="targetLabel"
-        :install-dir="config.installDir"
-        :version="preparedBundle?.version || ''"
-        :plan="bundlePlan"
-        :review="review"
-        :transaction="transaction"
-        :busy="busy"
-        :can-execute="canExecute"
-        :artifact-selection-issue="artifactSelectionIssue"
-        :preflighting="preflighting"
-        :preflight-passed="preflightPassed"
-        :preflight-message="preflightMessage"
-        :project-change="projectChange"
-        :executing="executing"
-        :recovering-transaction="recoveringTransaction"
-        :phase="phase"
-        :operation-error="operationError"
-        :progress-percent="progressPercent"
-        :progress-step="progressStep"
-        :progress-message="progressMessage"
-        :elapsed-text="elapsedText"
-        :result="result"
-        :diagnostics="diagnostics"
-        @previous="previousStep"
-        @preflight="runPreflight"
-        @execute="executeDeployment"
-        @recover="restorePreviousVersion"
-        @go-dashboard="emit('go-dashboard')"
-      />
     </div>
   </div>
 </template>
@@ -248,15 +252,16 @@ const {
   reviewError,
   checkingReview,
   reviewTab,
-  imageMediaDir,
-  imageSource,
-  imagePullGroups,
+  offlinePackages,
+  offlineDir,
+  offlineError,
+  loadingOfflinePackages,
+  localImages,
+  localImagesError,
+  loadingLocalImages,
   imagePending,
-  pendingDigestImages,
   imageCounts,
-  imageBlockedCount,
   imageNextBlockedReason,
-  imageRegistryLoadError,
   imagePhase,
   imageProgress,
   imageDiagnostics,
@@ -287,9 +292,10 @@ const {
   nextStep,
   previousStep,
   loadReview,
-  pickImageDirectory,
-  prepareImages,
-  setImagePullSelection,
+  loadOfflinePackages,
+  loadLocalImages,
+  importOfflinePackages,
+  importLocalImages,
   runPreflight,
   executeDeployment,
   restorePreviousVersion,
@@ -299,6 +305,12 @@ const {
   elapsedText
 } = useDeploymentWizard(config, emit);
 
+const terminalTarget = computed(() => ({
+  host: isRemote.value ? config.remoteHost || '' : '',
+  port: config.remotePort || 22,
+  user: isRemote.value ? config.remoteUser || '' : '',
+  keyPath: isRemote.value ? config.remoteKey || null : null
+}));
 const reviewExpanded = ref(false);
 const readyImageCount = computed(
   () => (review.value?.images || []).filter((image) => image.status === 'ready').length
@@ -326,6 +338,10 @@ const reviewSummaryDetail = computed(() => {
       ? `${reviewArtifactTotal.value} 个制品文件将写入`
       : '无需写入制品文件'
   ];
+  const portConflicts = (review.value.ports || []).filter((port) =>
+    ['docker', 'busy', 'unknown'].includes(port.status)
+  ).length;
+  if (portConflicts) parts.push(`${portConflicts} 个端口占用待确认`);
   const warnings = review.value.warnings || [];
   if (warnings.length === 1) parts.push(warnings[0]);
   else if (warnings.length) parts.push(`${warnings.length} 条提示，展开详情查看`);
@@ -359,6 +375,18 @@ watch(preparedBundle, () => {
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-card);
+}
+.deploy-summary {
+  padding: 0 0 18px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  border-bottom: 1px solid var(--border-color);
+}
+.deploy-divider {
+  margin: 24px 0;
+  border-top: 1px solid var(--border-color);
 }
 .review-summary-main {
   display: flex;

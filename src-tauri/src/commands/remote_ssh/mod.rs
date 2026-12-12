@@ -64,6 +64,124 @@ pub async fn setup_remote_ssh_key(
 }
 
 #[tauri::command]
+pub async fn open_ssh_terminal(
+    host: String,
+    port: u16,
+    user: String,
+    key_path: Option<String>,
+) -> Result<(), String> {
+    crate::commands::blocking::run(move || open_ssh_terminal_blocking(host, port, user, key_path))
+        .await
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_ssh_command(host: &str, port: u16, user: &str, key: Option<&str>) -> String {
+    let mut command = format!("ssh -p {port}");
+    if let Some(key) = key {
+        command.push_str(&format!(" -i \"{}\"", key.replace('"', "")));
+    }
+    command.push_str(&format!(" {user}@{host}"));
+    command
+}
+
+fn open_ssh_terminal_blocking(
+    host: String,
+    port: u16,
+    user: String,
+    key_path: Option<String>,
+) -> Result<(), String> {
+    let host = host.trim();
+    let user = user.trim();
+    let invalid = |value: &str| {
+        value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control() || character == '"' || character == '\'')
+    };
+    if invalid(host) || invalid(user) || (!host.is_empty() && user.is_empty()) {
+        return Err("目标主机或登录账号无效".to_string());
+    }
+    let key = if host.is_empty() {
+        None
+    } else {
+        resolve_existing_key(key_path, host)?
+    };
+    #[cfg(target_os = "windows")]
+    let ssh = if host.is_empty() {
+        String::new()
+    } else {
+        windows_ssh_command(host, port, user, key.as_deref())
+    };
+    #[cfg(not(target_os = "windows"))]
+    let ssh = {
+        let mut command = String::new();
+        if !host.is_empty() {
+            command = format!("ssh -p {} ", port);
+            if let Some(key) = key.as_deref() {
+                command.push_str("-i ");
+                command.push_str(&shell_quote(key));
+                command.push(' ');
+            }
+            command.push_str(&shell_quote(&format!("{user}@{host}")));
+        }
+        command
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "tell application \"Terminal\" to do script \"{}\"",
+            ssh.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .map_err(|error| format!("无法打开 Terminal：{error}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = Command::new("cmd");
+        if ssh.is_empty() {
+            command.args(["/C", "start", "", "cmd.exe"]);
+        } else {
+            command.args(["/C", "start", "", "cmd.exe", "/K", &ssh]);
+        }
+        command
+            .status()
+            .map_err(|error| format!("无法打开终端：{error}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for terminal in [
+            "x-terminal-emulator",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "xterm",
+        ] {
+            let mut command = Command::new(terminal);
+            if !ssh.is_empty() {
+                if terminal == "gnome-terminal" {
+                    command.args(["--", "sh", "-c", &ssh]);
+                } else {
+                    command.args(["-e", "sh", "-c", &ssh]);
+                }
+            }
+            if command.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        return Err("未找到可用终端，请手动打开终端并执行复制指令".to_string());
+    }
+
+    #[allow(unreachable_code)]
+    Err("当前系统暂不支持自动打开终端，请手动打开终端并执行复制指令".to_string())
+}
+
+#[tauri::command]
 pub async fn check_remote_env(
     host: String,
     port: u16,
@@ -294,6 +412,23 @@ mod tests {
             install_root_of("/srv/other", "deploy"),
             None,
             "unrelated directories must not produce a misleading suggestion"
+        );
+    }
+
+    #[test]
+    fn windows_ssh_command_quotes_the_key_and_keeps_the_target() {
+        assert_eq!(
+            windows_ssh_command("192.0.2.10", 2222, "deploy", None),
+            "ssh -p 2222 deploy@192.0.2.10"
+        );
+        assert_eq!(
+            windows_ssh_command(
+                "192.0.2.10",
+                22,
+                "deploy",
+                Some("C:\\Users\\deploy user\\id_ed25519")
+            ),
+            "ssh -p 22 -i \"C:\\Users\\deploy user\\id_ed25519\" deploy@192.0.2.10"
         );
     }
 
