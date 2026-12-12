@@ -13,6 +13,19 @@ pub(crate) fn find_binary(name: &str) -> String {
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_else(|| name.to_string());
     }
+    if cfg!(windows) {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let candidates = [
+            format!("{system_root}\\System32\\OpenSSH\\{name}.exe"),
+            format!("{system_root}\\System32\\{name}.exe"),
+        ];
+        if let Some(path) = candidates
+            .into_iter()
+            .find(|candidate| Path::new(candidate).is_file())
+        {
+            return path;
+        }
+    }
     let candidates = [
         format!("/usr/bin/{name}"),
         format!("/bin/{name}"),
@@ -23,6 +36,43 @@ pub(crate) fn find_binary(name: &str) -> String {
         .into_iter()
         .find(|candidate| Path::new(candidate).is_file())
         .unwrap_or_else(|| name.to_string())
+}
+
+pub(crate) fn ensure_ssh_client() -> Result<(), String> {
+    let mut command = Command::new(find_binary("ssh"));
+    crate::core::process::hide_console(&mut command);
+    match command.arg("-V").output() {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ssh_missing_message()),
+        Err(error) => Err(format!("无法启动 SSH 客户端：{error}")),
+    }
+}
+
+pub(crate) fn ensure_ssh_keygen() -> Result<(), String> {
+    let mut command = Command::new(find_binary("ssh-keygen"));
+    crate::core::process::hide_console(&mut command);
+    match command.arg("-?").output() {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            return Err("未检测到 ssh-keygen。请在 Windows 设置 → 应用 → 可选功能中安装「OpenSSH 客户端」。".to_string());
+            #[cfg(not(windows))]
+            return Err("未检测到 ssh-keygen，请先安装 OpenSSH 客户端。".to_string());
+        }
+        Err(error) => Err(format!("无法启动 ssh-keygen：{error}")),
+    }
+}
+
+fn ssh_missing_message() -> String {
+    #[cfg(windows)]
+    {
+        "未检测到 SSH 客户端。请在 Windows 设置 → 应用 → 可选功能中安装「OpenSSH 客户端」，安装后重试。"
+            .to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "未检测到 ssh 命令，请先安装 OpenSSH 客户端后重试。".to_string()
+    }
 }
 
 pub(crate) fn expand_tilde(raw: &str) -> String {
@@ -205,6 +255,7 @@ fn run_ssh_script_with_policy(
     strict_host_key: bool,
 ) -> Result<Output, String> {
     use crate::core::{process, shell};
+    ensure_ssh_client()?;
     let mut cmd = ssh_base_command_with_policy(host, port, user, key, strict_host_key);
     cmd.arg(shell::BASH_STDIN);
     process::run(
@@ -305,6 +356,12 @@ pub(crate) fn base64_encode(input: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_client_and_keygen_are_detected() {
+        ensure_ssh_client().unwrap();
+        ensure_ssh_keygen().unwrap();
+    }
 
     #[test]
     fn known_host_token_includes_non_default_port() {

@@ -122,6 +122,9 @@ fn open_ssh_terminal_blocking(
 ) -> Result<(), String> {
     let host = host.trim();
     let user = user.trim();
+    if !host.is_empty() {
+        ensure_ssh_client()?;
+    }
     let invalid = |value: &str| {
         value
             .chars()

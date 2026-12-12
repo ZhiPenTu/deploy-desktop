@@ -11,6 +11,7 @@ pub(crate) fn test_ssh_connection_blocking(
     user: String,
     key_path: Option<String>,
 ) -> Result<SshTestResult, String> {
+    ensure_ssh_client()?;
     let key = resolve_existing_key(key_path, &host)?;
     let start_time = std::time::Instant::now();
 

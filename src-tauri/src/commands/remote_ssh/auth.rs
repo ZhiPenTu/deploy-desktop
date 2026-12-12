@@ -11,6 +11,7 @@ pub(crate) fn setup_remote_ssh_key_blocking(
     password: Option<String>,
     key_path: Option<String>,
 ) -> Result<SshTestResult, String> {
+    ensure_ssh_keygen()?;
     let target_key = resolve_key_target(key_path, &host);
 
     let pub_key_path = format!("{}.pub", target_key);
