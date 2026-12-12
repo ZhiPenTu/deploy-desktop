@@ -91,7 +91,7 @@ else
   echo "DOCKER_RUNNING=no"
   echo "DOCKER_PERMISSION=unknown"
 fi
-for p in 8000 8001 18080 12881 6390 9092 20000; do
+for p in 80 8000 8001 18080 12881 6390 9092 20000; do
   if command -v ss >/dev/null 2>&1; then
     if ss -H -ltnu 2>/dev/null | awk '{print $5}' | grep -q ":$p$"; then
       echo "PORT_${p}=busy"
