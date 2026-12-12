@@ -181,6 +181,20 @@ else
     && [ ! -x /usr/sbin/iptables-nft ] && [ ! -x /sbin/iptables-nft ]; then
     IPTABLES=false
   fi
+  # IPv6 端口发布依赖 ip6tables，且必须同时开 experimental；缺任一项，
+  # 宿主机 IPv6 地址上的已发布端口就没有 DNAT 规则接管。
+  IP6TABLES=true
+  if ! command -v ip6tables >/dev/null 2>&1 \
+    && [ ! -x /usr/sbin/ip6tables ] && [ ! -x /sbin/ip6tables ] \
+    && [ ! -x /usr/sbin/ip6tables-nft ] && [ ! -x /sbin/ip6tables-nft ]; then
+    IP6TABLES=false
+  fi
+  # docker-proxy 会把容器看到的客户端 IP 换成容器网关，登录日志里的访客 IP 就失真；
+  # 没有 iptables 时端口只能靠 docker-proxy 转发，此时不能关掉它。
+  USERLAND_PROXY=false
+  if [ "$IPTABLES" != "true" ]; then
+    USERLAND_PROXY=true
+  fi
   as_root mkdir -p /etc/docker
   cat <<EOF | as_root tee /etc/docker/daemon.json >/dev/null
 {
@@ -191,6 +205,9 @@ else
   },
   "live-restore": true,
   "iptables": $IPTABLES,
+  "experimental": $IP6TABLES,
+  "ip6tables": $IP6TABLES,
+  "userland-proxy": $USERLAND_PROXY,
   "selinux-enabled": false
 }
 EOF

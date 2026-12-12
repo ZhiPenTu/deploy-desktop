@@ -639,6 +639,22 @@ function parseDbImport(stdout) {
   };
 }
 
+// iptables / ip6tables 可能只存在于 root 专用的 sbin 目录，MCP 进程的 PATH 不一定包含。
+async function binaryAvailable(names) {
+  for (const name of names) {
+    if (commandExists(name)) return true;
+    for (const dir of ['/usr/sbin', '/sbin', '/usr/bin', '/bin']) {
+      try {
+        await fs.access(path.join(dir, name), fsSync.constants.X_OK);
+        return true;
+      } catch {
+        // 继续尝试下一个候选路径
+      }
+    }
+  }
+  return false;
+}
+
 export async function installDocker(profile, options) {
   if (options.confirm !== true) throw new DeployError('安装 Docker 会修改系统文件，需要 confirm=true', { code: 'CONFIRM_REQUIRED' });
   const bundleDir = String(options.bundleDir || profile.bundleDir).replace(/\/+$/, '');
@@ -693,11 +709,32 @@ OOMScoreAdjust=-500
 [Install]
 WantedBy=multi-user.target
 SERVICE
-cat > /etc/docker/daemon.json <<'DAEMON'
+# IPv6 端口发布需要 experimental + ip6tables：缺了它，宿主机 IPv6 地址上的
+# 已发布端口没有 DNAT 规则接管，局域网 IPv6 客户端打不开网页。
+IP6TABLES_OK=true
+if ! command -v ip6tables >/dev/null 2>&1 && [ ! -x /usr/sbin/ip6tables ] && [ ! -x /sbin/ip6tables ] \
+  && [ ! -x /usr/sbin/ip6tables-nft ] && [ ! -x /sbin/ip6tables-nft ]; then
+  IP6TABLES_OK=false
+fi
+IPTABLES_OK=true
+if ! command -v iptables >/dev/null 2>&1 && [ ! -x /usr/sbin/iptables ] && [ ! -x /sbin/iptables ] \
+  && [ ! -x /usr/sbin/iptables-nft ] && [ ! -x /sbin/iptables-nft ]; then
+  IPTABLES_OK=false
+fi
+# docker-proxy 会以容器网关身份重新发起连接，容器里看到的客户端 IP 就变成网关；
+# 没有 iptables 时端口只能靠 docker-proxy 转发，此时不能关掉它。
+USERLAND_PROXY=false
+if [ "$IPTABLES_OK" != "true" ]; then
+  USERLAND_PROXY=true
+fi
+cat > /etc/docker/daemon.json <<DAEMON
 {
   "log-driver": "json-file",
   "log-opts": { "max-size": "100m", "max-file": "3" },
-  "live-restore": true
+  "live-restore": true,
+  "experimental": $IP6TABLES_OK,
+  "ip6tables": $IP6TABLES_OK,
+  "userland-proxy": $USERLAND_PROXY
 }
 DAEMON
 echo "STEP|3|success|Systemd 单元配置及日志策略写入完成"
@@ -766,7 +803,19 @@ OOMScoreAdjust=-500
 WantedBy=multi-user.target
 `);
     await fs.mkdir('/etc/docker', { recursive: true });
-    await fs.writeFile('/etc/docker/daemon.json', `${JSON.stringify({ 'log-driver': 'json-file', 'log-opts': { 'max-size': '100m', 'max-file': '3' }, 'live-restore': true }, null, 2)}\n`);
+    const hasIp6Tables = await binaryAvailable(['ip6tables', 'ip6tables-nft']);
+    const hasIptables = await binaryAvailable(['iptables', 'iptables-nft']);
+    const daemonConfig = {
+      'log-driver': 'json-file',
+      'log-opts': { 'max-size': '100m', 'max-file': '3' },
+      'live-restore': true,
+      // IPv6 端口发布需要 experimental + ip6tables；关闭 userland-proxy 才能让容器
+      // 看到真实客户端 IP，而不是被 docker-proxy 换成容器网关。
+      experimental: hasIp6Tables,
+      ip6tables: hasIp6Tables,
+      'userland-proxy': !hasIptables,
+    };
+    await fs.writeFile('/etc/docker/daemon.json', `${JSON.stringify(daemonConfig, null, 2)}\n`);
     steps.push({ step: '3', status: 'success', message: 'systemd 与 daemon.json 配置完成' });
     await run('systemctl', ['daemon-reload'], { timeoutMs: 60000 });
     await run('systemctl', ['enable', '--now', 'docker'], { timeoutMs: 120000 });
