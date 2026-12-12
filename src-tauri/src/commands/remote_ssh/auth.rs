@@ -166,6 +166,55 @@ echo KEY_INSTALLED
     )
 }
 
+#[cfg(target_os = "windows")]
+fn deploy_public_key_with_askpass(
+    host: &str,
+    port: u16,
+    user: &str,
+    password: &str,
+    remote_script: &str,
+) -> Result<(), String> {
+    let encoded = base64_encode(remote_script)?;
+    let remote_command = format!("printf %s {encoded} | base64 -d | bash");
+    let executable = std::env::current_exe().map_err(|error| format!("无法定位当前程序：{error}"))?;
+    let mut command = Command::new(find_binary("ssh"));
+    crate::core::process::hide_console(&mut command);
+    let output = command
+        .args([
+            "-o",
+            "BatchMode=no",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "PreferredAuthentications=password,keyboard-interactive",
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "ConnectTimeout=8",
+            "-p",
+            &port.to_string(),
+            &format!("{user}@{host}"),
+            &remote_command,
+        ])
+        .env("SSH_ASKPASS", executable)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("DISPLAY", ":0")
+        .env("DEPLOY_SSH_ASKPASS_PASSWORD", password)
+        .output()
+        .map_err(|error| format!("执行 ssh 密码登录失败：{error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        "密码登录失败".to_string()
+    } else {
+        stderr
+    })
+}
+
 pub(crate) fn deploy_public_key_with_password(
     host: &str,
     port: u16,
@@ -173,6 +222,10 @@ pub(crate) fn deploy_public_key_with_password(
     password: &str,
     remote_script: &str,
 ) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        return deploy_public_key_with_askpass(host, port, user, password, remote_script);
+    }
     let encoded = base64_encode(remote_script)?;
     let remote_command = format!("printf %s {encoded} | base64 -d | bash");
     let sshpass = find_binary("sshpass");

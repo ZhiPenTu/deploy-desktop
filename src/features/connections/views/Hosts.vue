@@ -133,7 +133,7 @@
         <pre>{{ resultMessage }}</pre>
       </div>
       <p v-if="resultPublicKey" class="field-hint">
-        复制公钥后追加到目标机的 ~/.ssh/authorized_keys。Windows 无法用密码自动下发公钥时，需要手动添加一次。
+        复制公钥后追加到目标机的 ~/.ssh/authorized_keys。Windows 自动下发失败时会自动复制公钥，可手动添加一次。
       </p>
       <template #footer>
         <el-button v-if="resultPublicKey" @click="copyPublicKey">复制公钥</el-button>
@@ -226,6 +226,12 @@ function showResult(title, message, success) {
   resultMessage.value = message;
   resultOk.value = success;
   resultVisible.value = true;
+  const key = resultPublicKey.value;
+  if (!key) return;
+  navigator.clipboard.writeText(key).then(
+    () => ElMessage.success('公钥已自动复制，可直接粘贴到目标机'),
+    () => {}
+  );
 }
 
 async function testHost(row) {

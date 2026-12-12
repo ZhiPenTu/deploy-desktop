@@ -69,7 +69,7 @@
 </template>
 
 <script setup>
-import { computed } from 'vue';
+import { computed, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { ArrowRight, FolderOpened } from '@element-plus/icons-vue';
 
@@ -103,6 +103,14 @@ const sshPublicKey = computed(() => {
     /(?:^|\n)(ssh-(?:ed25519|rsa)\s+[A-Za-z0-9+/=]+(?:\s+[^\n]+)?)/
   );
   return match ? match[1].trim() : '';
+});
+
+watch(sshPublicKey, (key) => {
+  if (!key) return;
+  navigator.clipboard.writeText(key).then(
+    () => ElMessage.success('公钥已自动复制，可直接粘贴到目标机'),
+    () => {}
+  );
 });
 
 async function copySshPublicKey() {

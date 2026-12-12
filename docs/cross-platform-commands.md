@@ -56,7 +56,7 @@
 ## 剩余事项
 
 1. `remote_ssh/env.rs` 的本地局域网部署脚本仅支持 macOS / Linux，Windows 会返回明确提示；如需 Windows 支持，需把脚本能力迁移到 Rust。
-2. Windows 密码方式下发公钥不可用，需改用密钥登录（界面已提示）。
+2. Windows 优先使用程序自身作为 SSH askpass 自动下发公钥；目标机 OpenSSH 不支持自动应答时，会自动复制公钥，可手动追加到 `authorized_keys`。
 3. Windows 平台分支的控制台隐藏与 PowerShell 查询需在 Windows 实机构建后复测。
 
 ## 验证方式
