@@ -519,17 +519,31 @@ pub async fn test_managed_host_connection(
 }
 
 pub(crate) fn test_managed_host_connection_blocking(app: AppHandle, id: String) -> Result<SshTestResult, String> {
-    let (host, credential) = host_connection_at(&config_dir(&app)?, &id)?;
-    test_ssh_connection_blocking(
-        host.address,
+    let dir = config_dir(&app)?;
+    let (host, credential) = host_connection_at(&dir, &id)?;
+    let key_result = test_ssh_connection_blocking(
+        host.address.clone(),
         host.port,
-        credential.username,
+        credential.username.clone(),
         if credential.private_key_path.is_empty() {
             None
         } else {
             Some(credential.private_key_path)
         },
-    )
+    );
+    if key_result.as_ref().map(|result| result.success).unwrap_or(false) {
+        return key_result;
+    }
+    let password = read_secrets(&dir)?.remove(&credential.id);
+    if let Some(password) = password.filter(|value| !value.is_empty()) {
+        return crate::commands::remote_ssh::test_ssh_connection_with_password_blocking(
+            host.address,
+            host.port,
+            credential.username,
+            &password,
+        );
+    }
+    key_result
 }
 
 #[tauri::command]

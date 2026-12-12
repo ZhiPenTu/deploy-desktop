@@ -49,6 +49,36 @@ pub async fn test_ssh_connection(
     result
 }
 
+pub(crate) fn test_ssh_connection_with_password_blocking(
+    host: String,
+    port: u16,
+    user: String,
+    password: &str,
+) -> Result<SshTestResult, String> {
+    let started = std::time::Instant::now();
+    match deploy_public_key_with_password(&host, port, &user, password, "echo PONG_DEPLOY_DESKTOP") {
+        Ok(()) => {
+            let elapsed = started.elapsed().as_millis() as u64;
+            Ok(SshTestResult {
+                success: true,
+                host,
+                user,
+                message: format!(
+                    "密码登录成功 (网络往返时延: {elapsed}ms)；尚未配置免密登录，可继续点击「配置免密」。"
+                ),
+                latency_ms: Some(elapsed),
+            })
+        }
+        Err(error) => Ok(SshTestResult {
+            success: false,
+            host,
+            user,
+            message: format!("密码登录失败：{error}"),
+            latency_ms: None,
+        }),
+    }
+}
+
 #[tauri::command]
 pub async fn setup_remote_ssh_key(
     host: String,
