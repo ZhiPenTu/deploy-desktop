@@ -167,81 +167,147 @@ echo KEY_INSTALLED
     )
 }
 
-#[cfg(target_os = "windows")]
-fn windows_askpass_script() -> &'static str {
-    "@echo off\r\npowershell.exe -NoProfile -NonInteractive -Command \"[Console]::Out.WriteLine($env:DEPLOY_SSH_ASKPASS_PASSWORD)\"\r\n"
-}
+struct PasswordAuthClient;
 
-#[cfg(target_os = "windows")]
-struct TempFileGuard(std::path::PathBuf);
+impl russh::client::Handler for PasswordAuthClient {
+    type Error = russh::Error;
 
-#[cfg(target_os = "windows")]
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
     }
 }
 
-#[cfg(target_os = "windows")]
-fn deploy_public_key_with_askpass(
+async fn authenticate_with_password_or_kbdint(
+    session: &mut russh::client::Handle<PasswordAuthClient>,
+    user: &str,
+    password: &str,
+) -> Result<bool, String> {
+    let auth_res = session
+        .authenticate_password(user, password)
+        .await
+        .map_err(|error| format!("SSH 密码认证通信失败：{error}"))?;
+    if auth_res.success() {
+        return Ok(true);
+    }
+
+    let mut response = session
+        .authenticate_keyboard_interactive_start(user, None)
+        .await
+        .map_err(|error| format!("SSH 交互认证通信失败：{error}"))?;
+
+    for _ in 0..4 {
+        match response {
+            russh::client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            russh::client::KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            russh::client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let answers = prompts
+                    .iter()
+                    .map(|prompt| {
+                        if prompt.prompt.is_empty() {
+                            String::new()
+                        } else {
+                            password.to_string()
+                        }
+                    })
+                    .collect();
+                response = session
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                    .map_err(|error| format!("SSH 交互认证响应失败：{error}"))?;
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+async fn deploy_public_key_with_password_async(
     host: &str,
     port: u16,
     user: &str,
     password: &str,
     remote_script: &str,
 ) -> Result<(), String> {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     let encoded = base64_encode(remote_script)?;
     let remote_command = format!("printf %s {encoded} | base64 -d | bash");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let script_path = std::env::temp_dir().join(format!(
-        "deploy-askpass-{}-{}.cmd",
-        std::process::id(),
-        nanos
-    ));
-    fs::write(&script_path, windows_askpass_script())
-        .map_err(|error| format!("创建临时认证脚本失败：{error}"))?;
-    let _guard = TempFileGuard(script_path.clone());
 
-    let mut command = Command::new(find_binary("ssh"));
-    crate::core::process::hide_console(&mut command);
-    let output = command
-        .stdin(std::process::Stdio::null())
-        .args([
-            "-o",
-            "BatchMode=no",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "LogLevel=ERROR",
-            "-o",
-            "PreferredAuthentications=password,keyboard-interactive",
-            "-o",
-            "PubkeyAuthentication=no",
-            "-o",
-            "ConnectTimeout=8",
-            "-p",
-            &port.to_string(),
-            &format!("{user}@{host}"),
-            &remote_command,
-        ])
-        .env("SSH_ASKPASS", &script_path)
-        .env("SSH_ASKPASS_REQUIRE", "force")
-        .env("DISPLAY", ":0")
-        .env("DEPLOY_SSH_ASKPASS_PASSWORD", password)
-        .output()
-        .map_err(|error| format!("执行 ssh 密码登录失败：{error}"))?;
-    if output.status.success() {
+    let config = Arc::new(russh::client::Config {
+        inactivity_timeout: Some(Duration::from_secs(20)),
+        ..Default::default()
+    });
+
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(8),
+        russh::client::connect(config, (host, port), PasswordAuthClient),
+    )
+    .await
+    .map_err(|_| "连接超时：请检查网络连通性，以及目标机防火墙是否放行 SSH 端口。".to_string())?
+    .map_err(|error| format!("无法连接目标主机 {host}:{port}：{error}"))?;
+
+    let authenticated =
+        authenticate_with_password_or_kbdint(&mut session, user, password).await?;
+    if !authenticated {
+        let _ = session
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
+        return Err(
+            "认证被拒绝：用户名或初始密码不正确，或目标主机未开启密码登录。".to_string(),
+        );
+    }
+
+    let mut channel = session
+        .channel_open_session()
+        .await
+        .map_err(|error| format!("打开 SSH 会话通道失败：{error}"))?;
+    channel
+        .exec(true, remote_command)
+        .await
+        .map_err(|error| format!("发送远程命令失败：{error}"))?;
+
+    let mut exit_status: Option<u32> = None;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            russh::ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+            russh::ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
+                stderr.extend_from_slice(&data);
+            }
+            russh::ChannelMsg::ExitStatus {
+                exit_status: code,
+            } => {
+                exit_status = Some(code);
+            }
+            _ => {}
+        }
+    }
+
+    let _ = session
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+
+    if exit_status == Some(0) {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(if stderr.is_empty() {
-        "密码登录失败".to_string()
+
+    let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
+    let stdout_text = String::from_utf8_lossy(&stdout).trim().to_string();
+    if !stderr_text.is_empty() {
+        Err(stderr_text)
+    } else if !stdout_text.is_empty() {
+        Err(stdout_text)
+    } else if let Some(code) = exit_status {
+        Err(format!("远程配置脚本执行失败（退出码 {code}）"))
     } else {
-        stderr
-    })
+        Err("远程会话异常中断，未能确认公钥是否写入成功".to_string())
+    }
 }
 
 pub(crate) fn deploy_public_key_with_password(
@@ -251,98 +317,23 @@ pub(crate) fn deploy_public_key_with_password(
     password: &str,
     remote_script: &str,
 ) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        return deploy_public_key_with_askpass(host, port, user, password, remote_script);
-    }
-    let encoded = base64_encode(remote_script)?;
-    let remote_command = format!("printf %s {encoded} | base64 -d | bash");
-    let sshpass = find_binary("sshpass");
+    let future = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            deploy_public_key_with_password_async(host, port, user, password, remote_script),
+        )
+        .await
+        .map_err(|_| "密码登录或公钥下发超时，请检查目标主机响应状态。".to_string())?
+    };
 
-    if Path::new(&sshpass).is_file() {
-        let mut sshpass_command = Command::new(sshpass);
-        crate::core::process::hide_console(&mut sshpass_command);
-        let output = sshpass_command
-            .env("SSHPASS", password)
-            .args([
-                "-e",
-                "ssh",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "LogLevel=ERROR",
-                "-o",
-                "PreferredAuthentications=password,keyboard-interactive",
-                "-o",
-                "PubkeyAuthentication=no",
-                "-o",
-                "ConnectTimeout=8",
-                "-p",
-                &port.to_string(),
-                &format!("{user}@{host}"),
-                &remote_command,
-            ])
-            .output()
-            .map_err(|e| format!("执行 sshpass 失败: {e}"))?;
-        if output.status.success() {
-            return Ok(());
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(future),
+        Err(_) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| format!("初始化异步运行时失败：{error}"))?;
+            runtime.block_on(future)
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if !stderr.is_empty() {
-            return Err(stderr);
-        }
-    }
-
-    let expect = find_binary("expect");
-    if !Path::new(&expect).is_file() {
-        #[cfg(windows)]
-        return Err(
-            "Windows 不支持使用密码自动下发公钥，请改用密钥登录，或手动将公钥添加到目标机"
-                .to_string(),
-        );
-        #[cfg(not(windows))]
-        return Err("系统未安装 sshpass 或 expect，无法自动使用密码登录".to_string());
-    }
-
-    let expect_script = r#"set timeout 25
-set password $env(DEPLOY_SSH_PASSWORD)
-set host $env(DEPLOY_SSH_HOST)
-set port $env(DEPLOY_SSH_PORT)
-set user $env(DEPLOY_SSH_USER)
-set b64 $env(DEPLOY_SSH_SCRIPT_B64)
-spawn ssh -o StrictHostKeyChecking=no -o LogLevel=ERROR -o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no -o ConnectTimeout=8 -p $port $user@$host "printf %s $b64 | base64 -d | bash"
-expect {
-  -re "(?i)password.*:" { send -- "$password\r"; exp_continue }
-  -re "(?i)permission denied" { exit 2 }
-  -re "(?i)connection refused" { exit 3 }
-  timeout { exit 4 }
-  eof
-}
-catch wait result
-exit [lindex $result 3]
-"#;
-
-    let script_path =
-        std::env::temp_dir().join(format!("deploy-ssh-key-{}.exp", std::process::id()));
-    fs::write(&script_path, expect_script).map_err(|e| format!("写入 expect 脚本失败: {e}"))?;
-    let mut expect_command = Command::new(expect);
-    crate::core::process::hide_console(&mut expect_command);
-    let output = expect_command
-        .arg(&script_path)
-        .env("DEPLOY_SSH_PASSWORD", password)
-        .env("DEPLOY_SSH_HOST", host)
-        .env("DEPLOY_SSH_PORT", port.to_string())
-        .env("DEPLOY_SSH_USER", user)
-        .env("DEPLOY_SSH_SCRIPT_B64", &encoded)
-        .output();
-    let _ = fs::remove_file(&script_path);
-
-    let output = output.map_err(|e| format!("执行 expect 失败: {e}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Err(if stderr.is_empty() { stdout } else { stderr })
     }
 }
