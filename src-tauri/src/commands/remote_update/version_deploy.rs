@@ -54,9 +54,17 @@ done
 "#,
         root = shell_quote(&format!("{install}/.deploy-desktop/transactions"))
     );
-    let output = run_ssh_script(host, port, user, key, &script)?;
+    let resolved_key = resolve_existing_key(key.map(str::to_string), host)?;
+    let output = run_ssh_script(host, port, user, resolved_key.as_deref(), &script)?;
     if !output.status.success() {
-        return Err("读取目标机部署事务失败，请检查 SSH 连接与目录权限".to_string());
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            return Err("读取目标机部署事务失败，请检查 SSH 连接与目录权限".to_string());
+        }
+        return Err(format!(
+            "读取目标机部署事务失败：{}",
+            crate::commands::remote_ssh::explain_ssh_failure(&stderr, resolved_key.as_deref())
+        ));
     }
     parse_remote_journal(&String::from_utf8_lossy(&output.stdout))
 }

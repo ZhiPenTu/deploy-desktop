@@ -155,7 +155,7 @@ fn ssh_base_command_with_policy(
         "-p",
         &port.to_string(),
     ]);
-    if let Some(key) = key {
+    if let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) {
         cmd.args(["-i", key]);
     }
     cmd.arg(format!("{user}@{host}"));
@@ -256,7 +256,9 @@ fn run_ssh_script_with_policy(
 ) -> Result<Output, String> {
     use crate::core::{process, shell};
     ensure_ssh_client()?;
-    let mut cmd = ssh_base_command_with_policy(host, port, user, key, strict_host_key);
+    let resolved_key = resolve_existing_key(key.map(str::to_string), host)?;
+    let mut cmd =
+        ssh_base_command_with_policy(host, port, user, resolved_key.as_deref(), strict_host_key);
     cmd.arg(shell::BASH_STDIN);
     process::run(
         cmd,
