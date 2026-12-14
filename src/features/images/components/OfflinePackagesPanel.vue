@@ -232,6 +232,8 @@ defineExpose({
 .ref-line {
   display: block;
   line-height: 1.7;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .muted-text {

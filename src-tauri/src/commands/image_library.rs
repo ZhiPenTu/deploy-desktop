@@ -970,7 +970,7 @@ pub(super) fn export_images_blocking(
     let mut existing_names = existing_package_names(&dir);
     let total = references.len();
     let mut results = Vec::with_capacity(total);
-    let mut exports = Vec::new();
+    let mut exports: Vec<(String, String, Option<String>)> = Vec::new();
 
     for (index, raw) in references.iter().enumerate() {
         let reference = match validate_reference(raw) {
@@ -998,7 +998,13 @@ pub(super) fn export_images_blocking(
             false,
         );
 
-        let file_name = unique_archive_name(&reference, &manifest_map, &existing_names);
+        let platform = docker_image_platform(&reference);
+        let file_name = unique_archive_name(
+            &reference,
+            platform.as_deref(),
+            &manifest_map,
+            &existing_names,
+        );
         existing_names.insert(file_name.clone());
         let target = dir.join(&file_name);
         let temp = dir.join(format!(".{file_name}.part"));
@@ -1035,7 +1041,7 @@ pub(super) fn export_images_blocking(
                     continue;
                 }
                 let size = fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0);
-                exports.push((reference.clone(), file_name.clone()));
+                exports.push((reference.clone(), file_name.clone(), platform));
                 results.push(ImageExportResult {
                     reference: reference.clone(),
                     file_name: file_name.clone(),
@@ -1111,12 +1117,54 @@ fn existing_package_names(dir: &Path) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+fn docker_image_platform(reference: &str) -> Option<String> {
+    let mut command = docker_command();
+    command.args([
+        "image",
+        "inspect",
+        "--format",
+        "{{.Os}}/{{.Architecture}}",
+        reference,
+    ]);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let platform = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && *line != "/")?
+        .to_string();
+    Some(platform)
+}
+
+pub(crate) fn platform_archive_suffix(platform: &str) -> Option<String> {
+    let mut suffix = String::new();
+    let mut prev_dash = false;
+    for ch in platform.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            suffix.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !suffix.is_empty() {
+            suffix.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = suffix.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 fn unique_archive_name(
     reference: &str,
+    platform: Option<&str>,
     manifest_map: &HashMap<String, Vec<String>>,
     existing_names: &HashSet<String>,
 ) -> String {
-    let base = archive_name_for(reference);
+    let base = archive_name_for(reference, platform);
     if !existing_names.contains(&base) {
         return base;
     }
@@ -1139,7 +1187,7 @@ fn unique_archive_name(
     }
 }
 
-fn archive_name_for(reference: &str) -> String {
+fn archive_name_for(reference: &str, platform: Option<&str>) -> String {
     let mut safe: String = reference
         .chars()
         .map(|character| {
@@ -1157,11 +1205,17 @@ fn archive_name_for(reference: &str) -> String {
     if safe.chars().count() > 120 {
         safe = safe.chars().take(96).collect();
     }
-    let lower = safe.to_ascii_lowercase();
-    if lower.ends_with(".tar") {
-        safe
+    let stem = if safe.to_ascii_lowercase().ends_with(".tar") {
+        safe[..safe.len() - 4].to_string()
     } else {
-        format!("{safe}.tar")
+        safe
+    };
+    let platform_tag = platform.and_then(platform_archive_suffix);
+    match platform_tag {
+        Some(tag) if !stem.to_ascii_lowercase().ends_with(&format!("_{tag}")) => {
+            format!("{stem}_{tag}.tar")
+        }
+        _ => format!("{stem}.tar"),
     }
 }
 
@@ -1197,7 +1251,10 @@ fn manifest_file_map(manifest: &Value) -> HashMap<String, Vec<String>> {
     map
 }
 
-fn update_manifest_for_exports(dir: &Path, exports: &[(String, String)]) -> Result<(), String> {
+fn update_manifest_for_exports(
+    dir: &Path,
+    exports: &[(String, String, Option<String>)],
+) -> Result<(), String> {
     if exports.is_empty() {
         return Ok(());
     }
@@ -1208,11 +1265,14 @@ fn update_manifest_for_exports(dir: &Path, exports: &[(String, String)]) -> Resu
     let object = root.as_object_mut().expect("manifest should be an object");
     object.entry("schemaVersion").or_insert(json!(1));
 
-    let exported_refs: HashSet<&str> = exports
+    let exported_ref_platforms: HashMap<&str, Option<&str>> = exports
         .iter()
-        .map(|(reference, _)| reference.as_str())
+        .map(|(reference, _, platform)| (reference.as_str(), platform.as_deref()))
         .collect();
-    let exported_files: HashSet<&str> = exports.iter().map(|(_, file)| file.as_str()).collect();
+    let exported_files: HashSet<&str> = exports
+        .iter()
+        .map(|(_, file, _)| file.as_str())
+        .collect();
     let files = object
         .get("files")
         .and_then(Value::as_array)
@@ -1227,6 +1287,7 @@ fn update_manifest_for_exports(dir: &Path, exports: &[(String, String)]) -> Resu
         if exported_files.contains(file) {
             continue;
         }
+        let entry_platform = entry.get("platform").and_then(Value::as_str);
         let original_images: Vec<String> = entry
             .get("images")
             .and_then(Value::as_array)
@@ -1240,7 +1301,16 @@ fn update_manifest_for_exports(dir: &Path, exports: &[(String, String)]) -> Resu
             .unwrap_or_default();
         let remaining: Vec<String> = original_images
             .iter()
-            .filter(|image| !exported_refs.contains(image.as_str()))
+            .filter(|image| {
+                match exported_ref_platforms.get(image.as_str()) {
+                    None => true,
+                    Some(exported_platform) => match (entry_platform, exported_platform) {
+                        // 同一镜像的不同平台离线包并存，互不覆盖映射。
+                        (Some(existing), Some(new_platform)) => existing != *new_platform,
+                        _ => false,
+                    },
+                }
+            })
             .cloned()
             .collect();
         if remaining.len() != original_images.len() {
@@ -1255,8 +1325,12 @@ fn update_manifest_for_exports(dir: &Path, exports: &[(String, String)]) -> Resu
         }
     }
 
-    for (reference, file) in exports {
-        filtered.push(json!({"file": file, "images": [reference]}));
+    for (reference, file, platform) in exports {
+        if let Some(platform) = platform {
+            filtered.push(json!({"file": file, "images": [reference], "platform": platform}));
+        } else {
+            filtered.push(json!({"file": file, "images": [reference]}));
+        }
     }
     object.insert("files".to_string(), Value::Array(filtered));
     write_manifest(dir, &root)
@@ -1466,11 +1540,22 @@ mod tests {
     #[test]
     fn archive_names_are_safe_and_end_with_tar() {
         assert_eq!(
-            archive_name_for("registry.example.com/demo/app:1.0.0"),
+            archive_name_for("registry.example.com/demo/app:1.0.0", None),
             "registry.example.com_demo_app_1.0.0.tar"
         );
-        assert_eq!(archive_name_for("../../etc/passwd"), "_.._etc_passwd.tar");
-        assert!(!archive_name_for("a/b:c").contains('/'));
+        assert_eq!(
+            archive_name_for("nginx:1.27-alpine", Some("linux/amd64")),
+            "nginx_1.27-alpine_linux-amd64.tar"
+        );
+        assert_eq!(
+            archive_name_for("redis:7.2.8", Some("linux/arm64")),
+            "redis_7.2.8_linux-arm64.tar"
+        );
+        assert_eq!(
+            archive_name_for("../../etc/passwd", None),
+            "_.._etc_passwd.tar"
+        );
+        assert!(!archive_name_for("a/b:c", Some("linux/amd64")).contains('/'));
     }
 
     #[test]
@@ -1561,7 +1646,11 @@ mod tests {
 
         update_manifest_for_exports(
             &dir,
-            &[("demo/backend:1".to_string(), "backend.tar".to_string())],
+            &[(
+                "demo/backend:1".to_string(),
+                "backend.tar".to_string(),
+                None,
+            )],
         )
         .unwrap();
 
@@ -1570,6 +1659,36 @@ mod tests {
         assert_eq!(map.get("stack.tar.gz").unwrap(), &vec!["demo/gateway:1"]);
         assert_eq!(map.get("app.tar").unwrap(), &vec!["demo/app:1"]);
         assert_eq!(map.get("backend.tar").unwrap(), &vec!["demo/backend:1"]);
+
+        // 同一镜像的不同平台离线包并存
+        update_manifest_for_exports(
+            &dir,
+            &[(
+                "nginx:1.27-alpine".to_string(),
+                "nginx_1.27-alpine_linux-amd64.tar".to_string(),
+                Some("linux/amd64".to_string()),
+            )],
+        )
+        .unwrap();
+        update_manifest_for_exports(
+            &dir,
+            &[(
+                "nginx:1.27-alpine".to_string(),
+                "nginx_1.27-alpine_linux-arm64.tar".to_string(),
+                Some("linux/arm64".to_string()),
+            )],
+        )
+        .unwrap();
+        let manifest = read_manifest(&dir);
+        let map = manifest_file_map(&manifest);
+        assert_eq!(
+            map.get("nginx_1.27-alpine_linux-amd64.tar").unwrap(),
+            &vec!["nginx:1.27-alpine"]
+        );
+        assert_eq!(
+            map.get("nginx_1.27-alpine_linux-arm64.tar").unwrap(),
+            &vec!["nginx:1.27-alpine"]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1581,7 +1700,7 @@ mod tests {
         let existing = existing_package_names(&dir);
         let manifest = HashMap::new();
         assert_eq!(
-            unique_archive_name("app", &manifest, &existing),
+            unique_archive_name("app", None, &manifest, &existing),
             "app-2.tar"
         );
         let _ = fs::remove_dir_all(&dir);

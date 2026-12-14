@@ -567,7 +567,7 @@ fn pull_remote_blocking(
         verify_remote_digest(host, port, user, key.as_deref(), image)?;
 
         if let Some(dir) = export_dir.as_deref().map(str::trim).filter(|dir| !dir.is_empty()) {
-            let file_name = format!("{}.tar", safe_file_name(&image.name));
+            let file_name = registry_export_file_name(&image.name, image.platform.as_deref());
             let target = format!("{}/{}", dir.trim_end_matches('/'), file_name);
             let script = format!(
                 "set -e\nmkdir -p {}\ndocker save -o {} {}\nstat -c '%s' {}\n",
@@ -731,7 +731,7 @@ fn pull_local_blocking(
 
         if let Some(dir) = export_dir.as_deref().map(str::trim).filter(|dir| !dir.is_empty()) {
             fs::create_dir_all(dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
-            let file_name = format!("{}.tar", safe_file_name(&image.name));
+            let file_name = registry_export_file_name(&image.name, image.platform.as_deref());
             let target = PathBuf::from(dir).join(file_name);
             // Docker 的输出路径不接受 Windows 扩展前缀，导出参数统一归一化。
             let docker_target = crate::core::path_guard::docker_path(&target);
@@ -869,6 +869,21 @@ fn run_local(args: &[String], config: Option<&Path>) -> Result<String, String> {
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn registry_export_file_name(name: &str, platform: Option<&str>) -> String {
+    let base = safe_file_name(name);
+    let stem = if base.to_ascii_lowercase().ends_with(".tar") {
+        base[..base.len() - 4].to_string()
+    } else {
+        base
+    };
+    match platform.and_then(super::image_library::platform_archive_suffix) {
+        Some(tag) if !stem.to_ascii_lowercase().ends_with(&format!("_{tag}")) => {
+            format!("{stem}_{tag}.tar")
+        }
+        _ => format!("{stem}.tar"),
+    }
 }
 
 fn safe_file_name(name: &str) -> String {
