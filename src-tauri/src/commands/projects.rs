@@ -484,16 +484,11 @@ pub(crate) fn derive_install_dir_from_working_dir(working_dir: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let sep = if trimmed.contains('\\') && !trimmed.contains('/') {
-        '\\'
-    } else {
-        '/'
-    };
     let clean = trimmed.trim_end_matches(['/', '\\']);
     if clean.is_empty() {
         return trimmed.to_string();
     }
-    if let Some((parent, tail)) = clean.rsplit_once(sep) {
+    if let Some((parent, tail)) = clean.rsplit_once(['/', '\\']) {
         if tail.eq_ignore_ascii_case("deploy") && !parent.is_empty() {
             return parent.to_string();
         }
@@ -1134,7 +1129,15 @@ fn validate_name(raw: &str) -> Result<String, String> {
 }
 
 fn validate_install_dir(raw: &str) -> Result<String, String> {
-    let value = raw.trim().trim_end_matches('/');
+    let mut value = raw.trim();
+    while value.ends_with(['/', '\\']) {
+        let candidate = &value[..value.len() - 1];
+        // 保留 Windows 盘符根目录（如 C:\）或 POSIX 根目录（/）以便后续根目录校验识别。
+        if candidate.is_empty() || (candidate.len() == 2 && candidate.ends_with(':')) {
+            break;
+        }
+        value = candidate;
+    }
     if value.is_empty() {
         return Err("请填写部署目录".to_string());
     }

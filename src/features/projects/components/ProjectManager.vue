@@ -366,10 +366,19 @@ function applyDiscovered(item) {
   ElMessage.success(`已采用部署目录：${item.installDir}`);
 }
 
+function defaultInstallDirForHost(hostId) {
+  const isWindows =
+    typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent || navigator.platform || '');
+  return isWindows && isLocalHost(hostId) ? 'C:\\deploy\\demo' : '/opt/demo';
+}
+
 watch(
   () => form.hostId,
-  () => {
+  (nextHostId) => {
     resetDiscovery();
+    if (!editingId.value && (form.installDir === '/opt/demo' || form.installDir === 'C:\\deploy\\demo')) {
+      form.installDir = defaultInstallDirForHost(nextHostId);
+    }
   }
 );
 
@@ -394,10 +403,11 @@ function openCreate() {
   resetDiscovery();
   const firstLocal = hosts.value.find((item) => item.kind === 'local');
   const defaultHost = firstLocal || hosts.value[0];
+  const hostId = defaultHost?.id || '';
   Object.assign(form, {
     name: '',
-    hostId: defaultHost?.id || '',
-    installDir: '/opt/demo',
+    hostId,
+    installDir: defaultInstallDirForHost(hostId),
     sourceId: sources.value[0]?.id || ''
   });
   editorVisible.value = true;
