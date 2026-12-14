@@ -457,6 +457,51 @@ fn set_active_host_at(dir: &Path, id: &str) -> Result<ConnectionInventory, Strin
     inventory_at(dir)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedHostTarget {
+    Local,
+    Remote {
+        host: String,
+        port: u16,
+        user: String,
+        key_path: Option<String>,
+    },
+}
+
+pub(crate) fn resolve_host_target(
+    app: &AppHandle,
+    host_id: &str,
+) -> Result<ResolvedHostTarget, String> {
+    let dir = config_dir(app)?;
+    let store = load_store(&dir)?;
+    let host = store
+        .hosts
+        .iter()
+        .find(|item| item.id == host_id)
+        .cloned()
+        .ok_or_else(|| "主机不存在或已被删除".to_string())?;
+    if host.kind == HOST_KIND_LOCAL {
+        return Ok(ResolvedHostTarget::Local);
+    }
+    let credential = store
+        .credentials
+        .iter()
+        .find(|item| item.id == host.credential_id)
+        .cloned()
+        .ok_or_else(|| "主机关联的凭证不存在，请编辑主机后重新选择".to_string())?;
+    let key_path = if credential.private_key_path.trim().is_empty() {
+        None
+    } else {
+        Some(credential.private_key_path)
+    };
+    Ok(ResolvedHostTarget::Remote {
+        host: host.address,
+        port: host.port,
+        user: credential.username,
+        key_path,
+    })
+}
+
 fn host_connection_at(dir: &Path, id: &str) -> Result<(ManagedHost, SshCredential), String> {
     let store = load_store(dir)?;
     let host = store

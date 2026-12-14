@@ -17,7 +17,7 @@ use super::remote_update::{
 };
 
 const COMPOSE_LIMIT: usize = 1024 * 1024;
-const CONTAINER_FORMAT: &str = "{{.Name}}\t{{.Config.Image}}\t{{.State.Status}}\t{{index .Config.Labels \"com.docker.compose.service\"}}\t{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}\t{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}";
+const CONTAINER_FORMAT: &str = "{{.Name}}\t{{.Config.Image}}\t{{.State.Status}}\t{{index .Config.Labels \"com.docker.compose.service\"}}\t{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}\t{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}\t{{index .Config.Labels \"com.docker.compose.project\"}}";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +84,17 @@ pub struct DeploymentArtifactReview {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeploymentContainerConflict {
+    pub container_name: String,
+    pub service: String,
+    pub state: String,
+    pub working_dir: String,
+    pub install_dir: String,
+    pub compose_project: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeploymentReview {
     pub compose_file: String,
     pub target_compose_file: String,
@@ -108,6 +119,7 @@ pub struct DeploymentReview {
     pub artifact_issues: Vec<String>,
     pub missing_images: Vec<String>,
     pub unready_images: Vec<String>,
+    pub container_conflicts: Vec<DeploymentContainerConflict>,
     pub issues: Vec<String>,
     pub warnings: Vec<String>,
     pub ready: bool,
@@ -153,6 +165,213 @@ pub async fn inspect_deployment_review(
         Err(error) => log::error!(target: "review", "部署核对失败：{error}"),
     }
     review
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictCleanupResult {
+    pub removed_containers: Vec<String>,
+    pub removed_volumes: Vec<String>,
+    pub message: String,
+}
+
+fn valid_docker_identifier(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 255
+        && !trimmed.starts_with('-')
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+}
+
+/// 停止并移除冲突容器；仅当 `remove_volumes` 为 true 时按旧 Compose 项目标签清理关联数据卷。
+#[tauri::command]
+pub async fn cleanup_conflict_containers(
+    containers: Vec<String>,
+    compose_projects: Vec<String>,
+    remove_volumes: bool,
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    key_path: Option<String>,
+) -> Result<ConflictCleanupResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cleanup_conflict_containers_blocking(
+            containers,
+            compose_projects,
+            remove_volumes,
+            host,
+            port,
+            user,
+            key_path,
+        )
+    })
+    .await
+    .map_err(|error| format!("清理冲突容器任务未能完成：{error}"))?
+}
+
+fn cleanup_conflict_containers_blocking(
+    containers: Vec<String>,
+    compose_projects: Vec<String>,
+    remove_volumes: bool,
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    key_path: Option<String>,
+) -> Result<ConflictCleanupResult, String> {
+    let mut clean_containers = Vec::new();
+    for raw in containers {
+        let name = raw.trim().trim_start_matches('/').to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if !valid_docker_identifier(&name) {
+            return Err(format!("无效的容器名称：{name}"));
+        }
+        if !clean_containers.contains(&name) {
+            clean_containers.push(name);
+        }
+    }
+    if clean_containers.is_empty() {
+        return Err("未指定需要清理的冲突容器".to_string());
+    }
+
+    let mut clean_projects = Vec::new();
+    for raw in compose_projects {
+        let name = raw.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if !valid_docker_identifier(&name) {
+            return Err(format!("无效的 Compose 项目名称：{name}"));
+        }
+        if !clean_projects.contains(&name) {
+            clean_projects.push(name);
+        }
+    }
+
+    let remote = host
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let removed_volumes = if let Some(host) = remote {
+        let user = user
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "请选择具有 SSH 登录账号的主机".to_string())?;
+        let key = resolve_existing_key(key_path, host)?;
+        let mut script = String::from("set -e\n");
+        let args = clean_containers
+            .iter()
+            .map(|name| shell_quote(name))
+            .collect::<Vec<_>>()
+            .join(" ");
+        script.push_str(&format!("docker rm -f {args} >/dev/null\n"));
+        if remove_volumes {
+            for project in &clean_projects {
+                let filter = shell_quote(&format!("label=com.docker.compose.project={project}"));
+                script.push_str(&format!(
+                    "for vol in $(docker volume ls -q --filter {filter}); do\n  docker volume rm -f \"$vol\" >/dev/null && printf 'VOL=%s\\n' \"$vol\"\ndone\n"
+                ));
+            }
+        }
+        let output = run_ssh_script(host, port.unwrap_or(22), user, key.as_deref(), &script)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "清理目标主机冲突容器失败，请检查 SSH 连接与 Docker 权限".to_string()
+            } else {
+                format!("清理目标主机冲突容器失败：{stderr}")
+            });
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("VOL="))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+    } else {
+        let mut cmd = docker_command();
+        cmd.args(["rm", "-f"]);
+        cmd.args(&clean_containers);
+        let output = cmd
+            .output()
+            .map_err(|error| format!("无法调用本机 Docker 清理冲突容器：{error}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "清理本机冲突容器失败，请确认 Docker 正在运行".to_string()
+            } else {
+                format!("清理本机冲突容器失败：{stderr}")
+            });
+        }
+        let mut volumes = Vec::new();
+        if remove_volumes {
+            for project in &clean_projects {
+                let mut list_cmd = docker_command();
+                list_cmd.args([
+                    "volume",
+                    "ls",
+                    "-q",
+                    "--filter",
+                    &format!("label=com.docker.compose.project={project}"),
+                ]);
+                let Ok(list_out) = list_cmd.output() else {
+                    continue;
+                };
+                if !list_out.status.success() {
+                    continue;
+                }
+                let found: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if found.is_empty() {
+                    continue;
+                }
+                let mut rm_cmd = docker_command();
+                rm_cmd.args(["volume", "rm", "-f"]);
+                rm_cmd.args(&found);
+                let rm_out = rm_cmd
+                    .output()
+                    .map_err(|error| format!("清理旧项目数据卷失败：{error}"))?;
+                if !rm_out.status.success() {
+                    let stderr = String::from_utf8_lossy(&rm_out.stderr).trim().to_string();
+                    return Err(if stderr.is_empty() {
+                        "清理旧项目数据卷失败".to_string()
+                    } else {
+                        format!("清理旧项目数据卷失败：{stderr}")
+                    });
+                }
+                volumes.extend(found);
+            }
+        }
+        volumes
+    };
+
+    let message = if remove_volumes {
+        format!(
+            "已停止并移除 {} 个冲突容器，同时清理了 {} 个旧项目数据卷。",
+            clean_containers.len(),
+            removed_volumes.len()
+        )
+    } else {
+        format!(
+            "已停止并移除 {} 个冲突容器，已保留原有数据卷。",
+            clean_containers.len()
+        )
+    };
+    log::info!(target: "review", "{message}");
+    Ok(ConflictCleanupResult {
+        removed_containers: clean_containers,
+        removed_volumes,
+        message,
+    })
 }
 
 fn review_blocking(
@@ -1320,6 +1539,7 @@ struct TargetContainer {
     health: String,
     service: String,
     working_dir: String,
+    compose_project: String,
 }
 
 fn parse_target_output(output: &str) -> Result<TargetSnapshot, String> {
@@ -1441,7 +1661,7 @@ fn parse_target_output(output: &str) -> Result<TargetSnapshot, String> {
 
 fn parse_container(line: &str) -> Option<TargetContainer> {
     let fields: Vec<&str> = line.split('\t').collect();
-    if fields.len() != 6
+    if !(fields.len() == 6 || fields.len() == 7)
         || fields[0].trim_start_matches('/').is_empty()
         || !valid_image_reference(fields[1])
         || ![
@@ -1465,6 +1685,7 @@ fn parse_container(line: &str) -> Option<TargetContainer> {
         service: fields[3].to_string(),
         working_dir: fields[4].to_string(),
         health: fields[5].to_string(),
+        compose_project: fields.get(6).copied().unwrap_or("").trim().to_string(),
     })
 }
 
@@ -1598,6 +1819,7 @@ fn compare_with_artifacts(
         ));
     }
     let mut service_reviews = Vec::new();
+    let mut container_conflicts: Vec<DeploymentContainerConflict> = Vec::new();
     for service in services {
         let old = current_services.iter().find(|old| old.name == service.name);
         let container = target.containers.iter().find(|container| {
@@ -1607,10 +1829,34 @@ fn compare_with_artifacts(
         });
         if let Some(container) = container {
             if !same_directory(&container.working_dir, &compose_working_dir) {
+                let conflict_install_dir =
+                    super::projects::derive_install_dir_from_working_dir(&container.working_dir);
+                let location_hint = if conflict_install_dir.is_empty() {
+                    String::new()
+                } else {
+                    format!("（当前归属目录：{conflict_install_dir}）")
+                };
                 issues.push(format!(
-                    "容器 {} 已存在，但不属于所选部署目录，请检查目标主机与部署位置",
-                    container.name
+                    "容器 {} 已存在{}，不属于所选部署目录，可切换到该目录更新或清理冲突容器后重试",
+                    container.name, location_hint
                 ));
+                if !container_conflicts
+                    .iter()
+                    .any(|item| item.container_name == container.name)
+                {
+                    container_conflicts.push(DeploymentContainerConflict {
+                        container_name: container.name.clone(),
+                        service: if container.service.is_empty() {
+                            service.name.clone()
+                        } else {
+                            container.service.clone()
+                        },
+                        state: container.state.clone(),
+                        working_dir: container.working_dir.clone(),
+                        install_dir: conflict_install_dir,
+                        compose_project: container.compose_project.clone(),
+                    });
+                }
             }
         }
         let change = match old {
@@ -1898,6 +2144,7 @@ fn compare_with_artifacts(
         artifact_issues,
         missing_images,
         unready_images,
+        container_conflicts,
         issues,
         warnings,
         ready,
@@ -2086,6 +2333,7 @@ mod tests {
                 health: "healthy".to_string(),
                 service: service.name,
                 working_dir: target.compose_working_dir.clone(),
+                compose_project: String::new(),
             });
         }
         target
@@ -2553,6 +2801,7 @@ mod tests {
             health: "healthy".to_string(),
             service: "web".to_string(),
             working_dir: target.compose_working_dir.clone(),
+            compose_project: String::new(),
         });
         let services = parse_services(desired).unwrap();
         let review = compare(

@@ -8,9 +8,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use std::time::SystemTime;
 
-use super::bundle::{Bundle, BundleDescriptor};
+use super::bundle::{Bundle, BundleDescriptor, DEPLOYED_RECORD_DIR, DEPLOYED_RECORD_FILE};
+use super::connections::{resolve_host_target, ResolvedHostTarget};
+use super::docker_setup::docker_command;
 use super::remote_ssh::{
-    base64_encode, ensure_known_host, run_ssh_script_strict_with_timeout, shell_quote,
+    base64_encode, ensure_known_host, explain_ssh_failure, run_ssh_script_strict_with_timeout,
+    run_ssh_script_with_timeout, shell_quote,
 };
 use crate::core::path_guard;
 
@@ -459,6 +462,347 @@ pub fn delete_project(id: String) -> Result<ProjectStore, String> {
         let _ = fs::remove_file(path);
     }
     Ok(store)
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredDeployment {
+    pub install_dir: String,
+    pub working_dir: String,
+    pub compose_project: String,
+    pub product: String,
+    pub version: String,
+    pub running_containers: usize,
+    pub total_containers: usize,
+    pub containers: Vec<String>,
+    pub has_deploy_record: bool,
+    pub has_env_file: bool,
+}
+
+pub(crate) fn derive_install_dir_from_working_dir(working_dir: &str) -> String {
+    let trimmed = working_dir.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let sep = if trimmed.contains('\\') && !trimmed.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let clean = trimmed.trim_end_matches(['/', '\\']);
+    if clean.is_empty() {
+        return trimmed.to_string();
+    }
+    if let Some((parent, tail)) = clean.rsplit_once(sep) {
+        if tail.eq_ignore_ascii_case("deploy") && !parent.is_empty() {
+            return parent.to_string();
+        }
+    }
+    clean.to_string()
+}
+
+#[tauri::command]
+pub async fn discover_host_deployments(
+    app: tauri::AppHandle,
+    host_id: String,
+) -> Result<Vec<DiscoveredDeployment>, String> {
+    tauri::async_runtime::spawn_blocking(move || discover_host_deployments_blocking(&app, &host_id))
+        .await
+        .map_err(|_| "扫描目标主机部署任务未完成".to_string())?
+}
+
+fn discover_host_deployments_blocking(
+    app: &tauri::AppHandle,
+    host_id: &str,
+) -> Result<Vec<DiscoveredDeployment>, String> {
+    let target = resolve_host_target(app, host_id.trim())?;
+    match target {
+        ResolvedHostTarget::Local => discover_local_deployments(),
+        ResolvedHostTarget::Remote {
+            host,
+            port,
+            user,
+            key_path,
+        } => discover_remote_deployments(&host, port, &user, key_path.as_deref()),
+    }
+}
+
+fn discover_local_deployments() -> Result<Vec<DiscoveredDeployment>, String> {
+    let mut command = docker_command();
+    command.args([
+        "ps",
+        "-a",
+        "--format",
+        "{{.Names}}\t{{.State}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.project.working_dir\"}}",
+    ]);
+    let output = command
+        .output()
+        .map_err(|error| format!("无法调用本机 Docker：{error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "读取本机 Docker 容器失败，请确认 Docker 已启动".to_string()
+        } else {
+            format!("读取本机 Docker 容器失败：{stderr}")
+        });
+    }
+    let mut items = parse_discovered_containers(&String::from_utf8_lossy(&output.stdout));
+    for item in &mut items {
+        let install = Path::new(&item.install_dir);
+        let record_path = install
+            .join(DEPLOYED_RECORD_DIR)
+            .join(DEPLOYED_RECORD_FILE);
+        if let Ok(raw) = fs::read_to_string(&record_path) {
+            if let Ok(record) = serde_json::from_str::<serde_json::Value>(&raw) {
+                item.has_deploy_record = true;
+                if let Some(product) = record.get("product").and_then(serde_json::Value::as_str) {
+                    item.product = product.to_string();
+                }
+                if let Some(version) = record.get("version").and_then(serde_json::Value::as_str) {
+                    item.version = version.to_string();
+                }
+            }
+        }
+        item.has_env_file = install.join(".env").is_file()
+            || Path::new(&item.working_dir).join(".env").is_file();
+    }
+    Ok(items)
+}
+
+fn discover_remote_deployments(
+    host: &str,
+    port: u16,
+    user: &str,
+    key: Option<&str>,
+) -> Result<Vec<DiscoveredDeployment>, String> {
+    let script = r#"set -e
+docker ps -a --format '{{.Names}}	{{.State}}	{{.Label "com.docker.compose.project"}}	{{.Label "com.docker.compose.project.working_dir"}}'
+"#;
+    let output = run_ssh_script_with_timeout(host, port, user, key, script, Duration::from_secs(30))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(explain_ssh_failure(&stderr, key));
+    }
+    let mut items = parse_discovered_containers(&String::from_utf8_lossy(&output.stdout));
+    if items.is_empty() {
+        return Ok(items);
+    }
+
+    let mut probe = String::from("set -e\n");
+    for (index, item) in items.iter().enumerate() {
+        let install = shell_quote(&item.install_dir);
+        let working = shell_quote(&item.working_dir);
+        let record = shell_quote(&format!(
+            "{}/{}/{}",
+            item.install_dir.trim_end_matches('/'),
+            DEPLOYED_RECORD_DIR,
+            DEPLOYED_RECORD_FILE
+        ));
+        probe.push_str(&format!(
+            "if [ -f {record} ]; then printf 'REC\\t{index}\\t'; base64 < {record} | tr -d '\\n'; printf '\\n'; fi\n\
+if [ -f {install}/.env ] || [ -f {working}/.env ]; then printf 'ENV\\t{index}\\tyes\\n'; fi\n"
+        ));
+    }
+    if let Ok(meta) = run_ssh_script_with_timeout(host, port, user, key, &probe, Duration::from_secs(20)) {
+        if meta.status.success() {
+            for line in String::from_utf8_lossy(&meta.stdout).lines() {
+                if let Some(rest) = line.strip_prefix("REC\t") {
+                    if let Some((idx, b64)) = rest.split_once('\t') {
+                        if let Ok(index) = idx.parse::<usize>() {
+                            if let Some(item) = items.get_mut(index) {
+                                if let Ok(bytes) = decode_base64_str(b64.trim()) {
+                                    if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                                        item.has_deploy_record = true;
+                                        if let Some(product) = record.get("product").and_then(serde_json::Value::as_str) {
+                                            item.product = product.to_string();
+                                        }
+                                        if let Some(version) = record.get("version").and_then(serde_json::Value::as_str) {
+                                            item.version = version.to_string();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = line.strip_prefix("ENV\t") {
+                    if let Some((idx, val)) = rest.split_once('\t') {
+                        if val.trim() == "yes" {
+                            if let Ok(index) = idx.parse::<usize>() {
+                                if let Some(item) = items.get_mut(index) {
+                                    item.has_env_file = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(items)
+}
+
+fn parse_discovered_containers(raw: &str) -> Vec<DiscoveredDeployment> {
+    use std::collections::BTreeMap;
+    let mut grouped: BTreeMap<String, DiscoveredDeployment> = BTreeMap::new();
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let name = fields[0].trim().trim_start_matches('/');
+        let state = fields[1].trim();
+        let project = fields[2].trim();
+        let working_dir = fields[3].trim();
+        if name.is_empty() || working_dir.is_empty() {
+            continue;
+        }
+        let install_dir = derive_install_dir_from_working_dir(working_dir);
+        if install_dir.is_empty() {
+            continue;
+        }
+        let key = format!("{install_dir}::{project}");
+        let entry = grouped.entry(key).or_insert_with(|| DiscoveredDeployment {
+            install_dir: install_dir.clone(),
+            working_dir: working_dir.to_string(),
+            compose_project: project.to_string(),
+            ..Default::default()
+        });
+        entry.total_containers += 1;
+        if state.eq_ignore_ascii_case("running") {
+            entry.running_containers += 1;
+        }
+        entry.containers.push(name.to_string());
+    }
+    let mut items: Vec<DiscoveredDeployment> = grouped.into_values().collect();
+    items.sort_by(|a, b| {
+        b.running_containers
+            .cmp(&a.running_containers)
+            .then_with(|| a.install_dir.cmp(&b.install_dir))
+    });
+    items
+}
+
+#[tauri::command]
+pub async fn fetch_project_env_from_target(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fetch_project_env_from_target_blocking(&app, &project_id)
+    })
+    .await
+    .map_err(|_| "读取目标主机环境变量任务未完成".to_string())?
+}
+
+fn fetch_project_env_from_target_blocking(
+    app: &tauri::AppHandle,
+    project_id: &str,
+) -> Result<String, String> {
+    let store = snapshot();
+    let project = store
+        .projects
+        .into_iter()
+        .find(|item| item.id == project_id.trim())
+        .ok_or_else(|| "所选项目不存在，请刷新后重试".to_string())?;
+    let install = project.install_dir.trim();
+    if install.is_empty() {
+        return Err("项目未配置部署目录，无法读取环境变量".to_string());
+    }
+    match resolve_host_target(app, &project.host_id)? {
+        ResolvedHostTarget::Local => {
+            let root = Path::new(install);
+            let candidates = [root.join(".env"), root.join("deploy").join(".env")];
+            let Some(found) = candidates.into_iter().find(|path| path.is_file()) else {
+                return Err("目标部署目录中未找到 .env 文件".to_string());
+            };
+            let content = fs::read_to_string(&found)
+                .map_err(|error| format!("读取环境变量文件失败：{error}"))?;
+            if content.len() > MAX_ENV_BYTES {
+                return Err("目标 .env 文件超过 256 KB 限制，无法载入".to_string());
+            }
+            Ok(content)
+        }
+        ResolvedHostTarget::Remote {
+            host,
+            port,
+            user,
+            key_path,
+        } => {
+            validate_remote_env_deploy_dir(install)?;
+            let dir = install.trim_end_matches('/');
+            let script = format!(
+                r#"set -e
+if [ -f {root}/.env ]; then
+  TARGET={root}/.env
+elif [ -f {root}/deploy/.env ]; then
+  TARGET={root}/deploy/.env
+else
+  echo '__NO_ENV_FILE__'
+  exit 0
+fi
+printf 'ENV_B64='
+base64 < "$TARGET" | tr -d '\n'
+printf '\n'
+"#,
+                root = shell_quote(dir)
+            );
+            let output = run_ssh_script_with_timeout(
+                &host,
+                port,
+                &user,
+                key_path.as_deref(),
+                &script,
+                Duration::from_secs(30),
+            )?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(explain_ssh_failure(&stderr, key_path.as_deref()));
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if stdout.lines().any(|line| line.trim() == "__NO_ENV_FILE__") {
+                return Err("目标主机部署目录中未找到 .env 文件".to_string());
+            }
+            let b64 = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("ENV_B64="))
+                .ok_or_else(|| "未能从目标主机读取环境变量内容".to_string())?;
+            let bytes = decode_base64_str(b64.trim())?;
+            if bytes.len() > MAX_ENV_BYTES {
+                return Err("目标 .env 文件超过 256 KB 限制，无法载入".to_string());
+            }
+            String::from_utf8(bytes)
+                .map_err(|_| "目标 .env 文件不是有效的 UTF-8 文本".to_string())
+        }
+    }
+}
+
+fn decode_base64_str(input: &str) -> Result<Vec<u8>, String> {
+    let mut output = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("目标返回的数据编码格式无效".to_string()),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(output)
 }
 
 #[tauri::command]

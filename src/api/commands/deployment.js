@@ -91,6 +91,23 @@ export async function loadOfflineImages(bundleDir, files = null) {
   });
 }
 
+export async function cleanupConflictContainers(
+  containers,
+  composeProjects = [],
+  removeVolumes = false,
+  target = null
+) {
+  return await invokeDesktop("cleanup_conflict_containers", {
+    containers,
+    composeProjects,
+    removeVolumes: Boolean(removeVolumes),
+    host: target?.host || null,
+    port: target?.port ?? null,
+    user: target?.user || null,
+    keyPath: target?.keyPath || null
+  });
+}
+
 export async function exportDeploymentImages(bundleDir, references, target) {
   return await invokeDesktop('export_deployment_images', {
     bundleDir,

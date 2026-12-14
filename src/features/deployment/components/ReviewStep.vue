@@ -432,6 +432,47 @@
         :service-name="configDiffService"
         :version="version"
       />
+      <div v-if="containerConflicts.length" class="conflict-box">
+        <div class="conflict-header">
+          <strong>检测到同名容器冲突（{{ containerConflicts.length }} 个）</strong>
+          <p class="field-hint">
+            以下容器已存在于目标主机，但不属于当前所选部署目录。可切换到原有部署目录进行平滑更新，或清理冲突容器后部署到当前目录。
+          </p>
+        </div>
+        <ul class="conflict-list">
+          <li v-for="item in containerConflicts" :key="item.containerName">
+            <code>{{ item.containerName }}</code>
+            <span class="muted">（{{ stateLabel(item.state) }}）</span>
+            <span v-if="item.installDir"> · 归属目录：<code>{{ item.installDir }}</code></span>
+          </li>
+        </ul>
+        <div class="conflict-actions">
+          <el-button
+            v-if="suggestedInstallDir"
+            type="primary"
+            size="small"
+            :disabled="busy || cleaningConflicts"
+            @click="emit('switch-install-dir', suggestedInstallDir)"
+          >
+            切换到 {{ suggestedInstallDir }} 并重新检查
+          </el-button>
+          <el-button
+            type="danger"
+            plain
+            size="small"
+            :loading="cleaningConflicts"
+            :disabled="busy"
+            @click="handleCleanupConflicts"
+          >
+            清理冲突容器并重新检查
+          </el-button>
+        </div>
+        <div class="conflict-volume-option">
+          <el-checkbox v-model="cleanupRemoveVolumes" :disabled="busy || cleaningConflicts">
+            清理冲突容器时同时删除旧项目数据卷（将清空数据库等持久化数据，请谨慎勾选）
+          </el-checkbox>
+        </div>
+      </div>
       <ul v-if="review.issues?.length" class="issue-list">
         <li v-for="issue in review.issues" :key="issue">
           {{ safeText(issue) }}
@@ -455,10 +496,10 @@
 
 <script setup>
 import { computed, ref, watch } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import { ArrowRight } from '@element-plus/icons-vue';
 import ConfigDiffDialog from './ConfigDiffDialog.vue';
-import { openSshTerminal } from '../../../api/tauri.js';
+import { cleanupConflictContainers, openSshTerminal } from '../../../api/tauri.js';
 import {
   artifactStatusLabel,
   artifactStatusTone,
@@ -510,8 +551,67 @@ const emit = defineEmits([
   'refresh-local-images',
   'import-local-images',
   'previous',
-  'next'
+  'next',
+  'switch-install-dir'
 ]);
+
+const cleaningConflicts = ref(false);
+const cleanupRemoveVolumes = ref(false);
+const containerConflicts = computed(() => props.review?.containerConflicts || []);
+const suggestedInstallDir = computed(() => {
+  const dirs = Array.from(
+    new Set(
+      containerConflicts.value
+        .map((item) => String(item.installDir || '').trim())
+        .filter(Boolean)
+    )
+  );
+  return dirs.length === 1 ? dirs[0] : '';
+});
+
+async function handleCleanupConflicts() {
+  if (cleaningConflicts.value || !containerConflicts.value.length) return;
+  const names = containerConflicts.value.map((item) => item.containerName);
+  const composeProjects = Array.from(
+    new Set(
+      containerConflicts.value
+        .map((item) => String(item.composeProject || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const volumeNote = cleanupRemoveVolumes.value
+    ? '同时将删除旧项目关联的数据卷（数据库等持久化数据会被清空且不可恢复）。'
+    : '原有数据卷将被保留，不会删除数据库等持久化数据。';
+  try {
+    await ElMessageBox.confirm(
+      `确认停止并移除以下 ${names.length} 个冲突容器？\n\n${names.join('、')}\n\n${volumeNote}`,
+      '确认清理冲突容器',
+      {
+        type: 'warning',
+        confirmButtonText: cleanupRemoveVolumes.value ? '确认移除容器与数据卷' : '确认移除容器',
+        cancelButtonText: '取消'
+      }
+    );
+  } catch {
+    return;
+  }
+  cleaningConflicts.value = true;
+  try {
+    const res = await cleanupConflictContainers(
+      names,
+      composeProjects,
+      cleanupRemoveVolumes.value,
+      props.isRemote ? props.terminalTarget : null
+    );
+    cleanupRemoveVolumes.value = false;
+    ElMessage.success(res?.message || '冲突容器已清理');
+    emit('recheck');
+  } catch (error) {
+    ElMessage.error(safeText(error) || '清理冲突容器失败');
+  } finally {
+    cleaningConflicts.value = false;
+  }
+}
 
 const configDiffOpen = ref(false);
 const configDiffService = ref('');
@@ -924,6 +1024,33 @@ code {
   color: var(--text-muted);
   font-size: 12px;
   line-height: 1.5;
+}
+.conflict-box {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--el-color-warning-light-5);
+  border-radius: var(--radius-sm);
+  background: var(--el-color-warning-light-9);
+}
+.conflict-header strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 13px;
+}
+.conflict-list {
+  margin: 10px 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.8;
+}
+.conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.conflict-volume-option {
+  margin-top: 8px;
 }
 @media (max-width: 760px) {
   .step-card {

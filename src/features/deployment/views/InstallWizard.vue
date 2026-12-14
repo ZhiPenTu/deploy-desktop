@@ -131,6 +131,7 @@
           :importing-images="importingImages"
           :review-tab="reviewTab"
           @recheck="loadReview"
+          @switch-install-dir="switchInstallDir"
           @refresh-offline-packages="loadOfflinePackages"
           @import-offline-packages="importOfflinePackages"
           @refresh-local-images="loadLocalImages"
@@ -292,6 +293,7 @@ const {
   nextStep,
   previousStep,
   loadReview,
+  switchInstallDir,
   loadOfflinePackages,
   loadLocalImages,
   importOfflinePackages,

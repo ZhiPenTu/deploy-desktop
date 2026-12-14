@@ -1,7 +1,8 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { ElMessageBox } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import { selectLocalPath as open } from '../../../api/tauri.js';
-import { connectionInventory } from '../../connections/state.js';
+import { connectionInventory, reloadProjectState } from '../../connections/state.js';
+import { projectState } from '../../../config/project.js';
 import { useDesktopProgress } from '../../../shared/composables/useDesktopProgress.js';
 import {
   exportLocalDockerImages,
@@ -17,6 +18,7 @@ import {
   recoverDeploymentTransaction,
   removeRemoteImageFiles,
   scanOfflinePackages,
+  updateProject,
   uploadRemoteImageBundle
 } from '../../../api/tauri.js';
 import { validInstallDir, createDeploymentContext, contextTarget } from '../domain/context.js';
@@ -1083,6 +1085,31 @@ export function useDeploymentWizard(config, emit) {
     }
   }
 
+  async function switchInstallDir(nextDir) {
+    const dir = String(nextDir || '').trim();
+    if (!dir) return;
+    config.installDir = dir;
+    const activeId = projectState.activeProjectId;
+    const current = (projectState.projects || []).find((item) => item.id === activeId);
+    if (current) {
+      try {
+        await updateProject({
+          id: current.id,
+          name: current.name,
+          hostId: current.hostId,
+          installDir: dir,
+          sourceId: current.sourceId || ''
+        });
+        await reloadProjectState();
+      } catch (error) {
+        ElMessage.warning(safeText(error) || '已切换当前向导目录，但保存项目配置失败');
+      }
+    }
+    ElMessage.success(`已切换部署目录为：${dir}`);
+    await loadReview();
+    await inspectTransaction();
+  }
+
   function executionContext() {
     return createDeploymentContext({
       connection: config,
@@ -1095,5 +1122,5 @@ export function useDeploymentWizard(config, emit) {
 
   const { progressStep, progressPercent, progressMessage, elapsedText } = executionFeedback;
 
-  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, autoInstalling, autoInstallMessage, autoInstallPercent, autoInstallSteps, autoInstallError, predownloading, predownloadMessage, predownloadPercent, predownloadError, bundleOptions, bundleArch, bundleVersion, bundleSelection, bundleOptionsLoading, bundleOptionsError, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, offlinePackages, offlineDir, offlineError, loadingOfflinePackages, localImages, localImagesError, loadingLocalImages, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, autoInstallDocker, predownloadDocker, selectBundleArch, nextStep, previousStep, loadReview, loadOfflinePackages, loadLocalImages, importOfflinePackages, importLocalImages, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
+  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, autoInstalling, autoInstallMessage, autoInstallPercent, autoInstallSteps, autoInstallError, predownloading, predownloadMessage, predownloadPercent, predownloadError, bundleOptions, bundleArch, bundleVersion, bundleSelection, bundleOptionsLoading, bundleOptionsError, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, offlinePackages, offlineDir, offlineError, loadingOfflinePackages, localImages, localImagesError, loadingLocalImages, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, autoInstallDocker, predownloadDocker, selectBundleArch, nextStep, previousStep, loadReview, switchInstallDir, loadOfflinePackages, loadLocalImages, importOfflinePackages, importLocalImages, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
 }

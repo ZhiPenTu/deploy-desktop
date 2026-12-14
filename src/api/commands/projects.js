@@ -25,6 +25,14 @@ export async function saveProjectEnv(projectId, content) {
   return await invokeDesktop('save_project_env', { projectId, content });
 }
 
+export async function fetchProjectEnvFromTarget(projectId) {
+  return await invokeDesktop('fetch_project_env_from_target', { projectId });
+}
+
+export async function discoverHostDeployments(hostId) {
+  return await invokeDesktop('discover_host_deployments', { hostId });
+}
+
 export async function openLocalDirectory(path) {
   return await invokeDesktop('open_local_directory', { path });
 }

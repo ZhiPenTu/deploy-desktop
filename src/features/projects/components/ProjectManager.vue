@@ -110,7 +110,43 @@
         </el-select>
       </el-form-item>
       <el-form-item label="部署目录">
-        <el-input v-model="form.installDir" placeholder="例如：/opt/demo" />
+        <div class="dir-input-row">
+          <el-input v-model="form.installDir" placeholder="例如：/opt/demo" />
+          <el-button
+            :loading="discovering"
+            :disabled="!form.hostId"
+            @click="scanHostDeployments"
+          >
+            扫描已有部署
+          </el-button>
+        </div>
+      </el-form-item>
+      <el-form-item v-if="discoveredError || discoveredLoaded" label="已有部署">
+        <div class="discovered-panel">
+          <p v-if="discoveredError" class="discovered-error">{{ discoveredError }}</p>
+          <p v-else-if="!discoveredList.length" class="discovered-empty">
+            未在所选主机检测到运行中的 Compose 部署，可直接填写新目录进行首次部署。
+          </p>
+          <div v-else class="discovered-list">
+            <div
+              v-for="item in discoveredList"
+              :key="`${item.installDir}-${item.composeProject}`"
+              class="discovered-item"
+            >
+              <div class="discovered-meta">
+                <code class="mono-text">{{ item.installDir }}</code>
+                <span class="discovered-sub">
+                  {{ item.product || item.composeProject || '已有服务' }}
+                  <template v-if="item.version"> · {{ item.version }}</template>
+                  · {{ item.runningContainers }}/{{ item.totalContainers }} 个容器运行中
+                </span>
+              </div>
+              <el-button size="small" type="primary" plain @click="applyDiscovered(item)">
+                采用此目录
+              </el-button>
+            </div>
+          </div>
+        </div>
       </el-form-item>
       <el-form-item label="制品源">
         <el-select v-model="form.sourceId" placeholder="可选" clearable class="full-width">
@@ -134,8 +170,18 @@
     :close-on-click-modal="false"
   >
     <p class="dialog-tip">
-      保存后，本机部署会写入部署目录的 .env；远程部署会先上传到目标部署目录的 .env。内容不会显示在部署日志中。
+      保存后，本机部署会写入部署目录的 .env；远程部署会先上传到目标部署目录的 .env。未在本机保存时，更新部署会保留目标机已有的 .env。内容不会显示在部署日志中。
     </p>
+    <div class="env-toolbar">
+      <el-button
+        size="small"
+        :loading="envFetching"
+        :disabled="envLoading || envSaving"
+        @click="fetchEnvFromTarget"
+      >
+        从目标机读取当前配置
+      </el-button>
+    </div>
     <el-input
       v-model="envContent"
       class="env-editor"
@@ -152,12 +198,14 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Document, FolderOpened, Monitor, Plus, Refresh } from '@element-plus/icons-vue';
 import {
   createProject,
   deleteProject,
+  discoverHostDeployments,
+  fetchProjectEnvFromTarget,
   getProjectEnv,
   listArtifactSources,
   openLocalDirectory,
@@ -182,10 +230,15 @@ const sources = ref([]);
 const envVisible = ref(false);
 const envSaving = ref(false);
 const envLoading = ref(false);
+const envFetching = ref(false);
 const envRequest = ref(0);
 const envProjectId = ref('');
 const envProjectName = ref('');
 const envContent = ref('');
+const discovering = ref(false);
+const discoveredLoaded = ref(false);
+const discoveredError = ref('');
+const discoveredList = ref([]);
 
 const form = reactive({
   name: '',
@@ -257,6 +310,69 @@ async function saveEnv() {
   }
 }
 
+async function fetchEnvFromTarget() {
+  if (envFetching.value || envLoading.value || !envProjectId.value) return;
+  if (envContent.value.trim()) {
+    try {
+      await ElMessageBox.confirm(
+        '读取目标机当前 .env 将替换编辑器中的内容（点击保存后才会写入本机），是否继续？',
+        '读取目标机环境变量',
+        { type: 'warning', confirmButtonText: '继续读取', cancelButtonText: '取消' }
+      );
+    } catch {
+      return;
+    }
+  }
+  envFetching.value = true;
+  try {
+    const content = await fetchProjectEnvFromTarget(envProjectId.value);
+    envContent.value = content;
+    ElMessage.success('已读取目标机当前环境变量，请确认后点击保存');
+  } catch (error) {
+    ElMessage.error(errorText(error));
+  } finally {
+    envFetching.value = false;
+  }
+}
+
+function resetDiscovery() {
+  discovering.value = false;
+  discoveredLoaded.value = false;
+  discoveredError.value = '';
+  discoveredList.value = [];
+}
+
+async function scanHostDeployments() {
+  if (!form.hostId || discovering.value) return;
+  discovering.value = true;
+  discoveredError.value = '';
+  discoveredLoaded.value = false;
+  try {
+    discoveredList.value = await discoverHostDeployments(form.hostId);
+    discoveredLoaded.value = true;
+  } catch (error) {
+    discoveredList.value = [];
+    discoveredError.value = errorText(error);
+  } finally {
+    discovering.value = false;
+  }
+}
+
+function applyDiscovered(item) {
+  form.installDir = item.installDir;
+  if (!form.name.trim()) {
+    form.name = item.product || item.composeProject || '已有项目';
+  }
+  ElMessage.success(`已采用部署目录：${item.installDir}`);
+}
+
+watch(
+  () => form.hostId,
+  () => {
+    resetDiscovery();
+  }
+);
+
 async function load() {
   loading.value = true;
   try {
@@ -275,6 +391,7 @@ async function load() {
 
 function openCreate() {
   editingId.value = '';
+  resetDiscovery();
   const firstLocal = hosts.value.find((item) => item.kind === 'local');
   const defaultHost = firstLocal || hosts.value[0];
   Object.assign(form, {
@@ -288,6 +405,7 @@ function openCreate() {
 
 function openEdit(row) {
   editingId.value = row.id;
+  resetDiscovery();
   Object.assign(form, {
     name: row.name,
     hostId: row.hostId,
@@ -368,6 +486,63 @@ onMounted(load);
 .settings-card {
   padding: 22px 24px;
   margin-bottom: 18px;
+}
+
+.dir-input-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+
+.discovered-panel {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--panel-subtle);
+}
+
+.discovered-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.discovered-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.discovered-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.discovered-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.discovered-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.discovered-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--el-color-danger);
+}
+
+.env-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin: 10px 0 8px;
 }
 
 .card-title-bar {
