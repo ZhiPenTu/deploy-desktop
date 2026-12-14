@@ -6,6 +6,7 @@ fn main() {
     use std::io::Write;
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(password.as_bytes());
+    let _ = stdout.write_all(b"\n");
     let _ = stdout.flush();
     return;
   }

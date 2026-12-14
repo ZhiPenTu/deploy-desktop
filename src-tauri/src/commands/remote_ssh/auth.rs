@@ -168,6 +168,21 @@ echo KEY_INSTALLED
 }
 
 #[cfg(target_os = "windows")]
+fn windows_askpass_script() -> &'static str {
+    "@echo off\r\npowershell.exe -NoProfile -NonInteractive -Command \"[Console]::Out.WriteLine($env:DEPLOY_SSH_ASKPASS_PASSWORD)\"\r\n"
+}
+
+#[cfg(target_os = "windows")]
+struct TempFileGuard(std::path::PathBuf);
+
+#[cfg(target_os = "windows")]
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn deploy_public_key_with_askpass(
     host: &str,
     port: u16,
@@ -177,10 +192,23 @@ fn deploy_public_key_with_askpass(
 ) -> Result<(), String> {
     let encoded = base64_encode(remote_script)?;
     let remote_command = format!("printf %s {encoded} | base64 -d | bash");
-    let executable = std::env::current_exe().map_err(|error| format!("无法定位当前程序：{error}"))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let script_path = std::env::temp_dir().join(format!(
+        "deploy-askpass-{}-{}.cmd",
+        std::process::id(),
+        nanos
+    ));
+    fs::write(&script_path, windows_askpass_script())
+        .map_err(|error| format!("创建临时认证脚本失败：{error}"))?;
+    let _guard = TempFileGuard(script_path.clone());
+
     let mut command = Command::new(find_binary("ssh"));
     crate::core::process::hide_console(&mut command);
     let output = command
+        .stdin(std::process::Stdio::null())
         .args([
             "-o",
             "BatchMode=no",
@@ -199,7 +227,7 @@ fn deploy_public_key_with_askpass(
             &format!("{user}@{host}"),
             &remote_command,
         ])
-        .env("SSH_ASKPASS", executable)
+        .env("SSH_ASKPASS", &script_path)
         .env("SSH_ASKPASS_REQUIRE", "force")
         .env("DISPLAY", ":0")
         .env("DEPLOY_SSH_ASKPASS_PASSWORD", password)
