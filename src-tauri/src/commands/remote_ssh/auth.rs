@@ -234,7 +234,8 @@ async fn deploy_public_key_with_password_async(
     use std::sync::Arc;
     use std::time::Duration;
 
-    let encoded = base64_encode(remote_script)?;
+    let normalized_script = remote_script.replace("\r\n", "\n");
+    let encoded = base64_encode(&normalized_script)?;
     let remote_command = format!("printf %s {encoded} | base64 -d | bash");
 
     let config = Arc::new(russh::client::Config {
