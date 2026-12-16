@@ -18,12 +18,14 @@ const MANIFEST_FILE: &str = "images.json";
 const DEFAULT_DIR_NAME: &str = "部署舱";
 const LEGACY_DIR_NAME: &str = "离线部署助手";
 const DEFAULT_PACKAGE_DIR: &str = "离线镜像包";
+const DEFAULT_DOCKER_BUNDLE_DIR: &str = "Docker环境离线包";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageLibrarySettings {
     pub offline_dir: String,
     pub default_dir: String,
+    pub docker_bundle_dir: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -98,8 +100,12 @@ pub struct ImageLibraryProgress {
 
 #[tauri::command]
 pub fn get_image_library_settings(app: AppHandle) -> Result<ImageLibrarySettings, String> {
+    let offline_dir = effective_offline_dir(&app);
     Ok(ImageLibrarySettings {
-        offline_dir: effective_offline_dir(&app).display().to_string(),
+        docker_bundle_dir: resolve_docker_bundle_dir_from_offline_dir(&offline_dir)
+            .display()
+            .to_string(),
+        offline_dir: offline_dir.display().to_string(),
         default_dir: default_offline_dir(&app).display().to_string(),
     })
 }
@@ -122,6 +128,9 @@ pub fn save_image_library_settings(
     )?;
 
     Ok(ImageLibrarySettings {
+        docker_bundle_dir: resolve_docker_bundle_dir_from_offline_dir(&dir)
+            .display()
+            .to_string(),
         offline_dir: dir.display().to_string(),
         default_dir: default_offline_dir(&app).display().to_string(),
     })
@@ -660,6 +669,24 @@ pub(crate) fn effective_offline_dir(app: &AppHandle) -> PathBuf {
     } else {
         absolute_path(saved)
     }
+}
+
+/// Docker 环境离线包与离线镜像包统一放在同一离线根目录下。
+pub(crate) fn resolve_docker_bundle_dir_from_offline_dir(offline_dir: &Path) -> PathBuf {
+    if offline_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == DEFAULT_PACKAGE_DIR)
+    {
+        if let Some(parent) = offline_dir.parent() {
+            return parent.join(DEFAULT_DOCKER_BUNDLE_DIR);
+        }
+    }
+    offline_dir.join(DEFAULT_DOCKER_BUNDLE_DIR)
+}
+
+pub(crate) fn effective_docker_bundle_dir(app: &AppHandle) -> PathBuf {
+    resolve_docker_bundle_dir_from_offline_dir(&effective_offline_dir(app))
 }
 
 fn normalize_offline_dir(raw: &str) -> Result<PathBuf, String> {

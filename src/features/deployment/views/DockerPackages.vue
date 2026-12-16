@@ -35,15 +35,13 @@
         <h3>Linux 一体安装包</h3>
         <div class="section-actions">
           <span class="hint">{{ bundleHint }}</span>
-          <el-button
-            v-if="bundleDir && hasDownloadedBundles"
-            link
-            type="primary"
-            @click="openDownloadDir(bundleDir)"
-          >
-            打开文件位置
-          </el-button>
         </div>
+      </div>
+      <div v-if="bundleDir" class="dir-row">
+        <span class="dir-label">保存目录</span>
+        <code class="path-text">{{ bundleDir }}</code>
+        <el-button size="small" @click="openDownloadDir(bundleDir)">打开文件位置</el-button>
+        <el-button size="small" @click="emit('go-settings', 'images')">修改目录</el-button>
       </div>
       <el-table
         v-loading="loadingBundles"
@@ -105,6 +103,8 @@ import {
 } from '../../../api/tauri.js';
 import { errorText } from '../../../shared/errors.js';
 import { formatSize } from '../../../shared/format.js';
+
+const emit = defineEmits(['go-settings']);
 
 const bundles = ref([]);
 const bundleWarnings = ref([]);
@@ -280,6 +280,30 @@ onBeforeUnmount(() => {
   font-size: 14px;
   font-weight: 650;
   color: var(--text-main);
+}
+.dir-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--panel-subtle);
+}
+.dir-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.path-text {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  color: var(--primary-color);
+  background: rgba(66, 133, 244, 0.08);
+  font-family: "SFMono-Regular", Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
 }
 .section-actions {
   display: flex;

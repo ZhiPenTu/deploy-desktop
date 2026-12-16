@@ -58,7 +58,7 @@
           @go-projects="navigateTab('projects')"
         />
 
-        <DockerPackages v-else-if="currentTab === 'packages'" />
+        <DockerPackages v-else-if="currentTab === 'packages'" @go-settings="openSettings" />
 
         <ArtifactCenter
           v-else-if="currentTab === 'artifacts'"

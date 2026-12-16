@@ -132,11 +132,11 @@
 
         <div class="card-surface settings-card">
           <div class="card-title-bar">
-            <h3>离线镜像包</h3>
-            <span class="hint">从镜像列表导出的 tar 包保存在此目录</span>
+            <h3>离线文件目录</h3>
+            <span class="hint">离线镜像包与 Docker 环境离线包统一放在同一目录下</span>
           </div>
-          <el-form label-width="110px">
-            <el-form-item label="保存目录">
+          <el-form label-width="130px">
+            <el-form-item label="离线镜像包目录">
               <div class="dir-row">
                 <el-input v-model="offlineDir" placeholder="/path/to/offline-images" />
                 <el-button @click="pickOfflineDir">
@@ -145,7 +145,12 @@
                 </el-button>
               </div>
               <div class="field-hint">
-                默认目录：{{ defaultOfflineDir || '读取中' }}。导出、导入和删除离线包都以该目录为准。
+                默认目录：{{ defaultOfflineDir || '读取中' }}。导出、导入和删除离线镜像包都以该目录为准。
+              </div>
+            </el-form-item>
+            <el-form-item label="Docker 环境离线包">
+              <div class="field-hint" style="margin-top: 0">
+                <code>{{ dockerBundleDir || '随离线镜像包目录自动同步' }}</code>
               </div>
             </el-form-item>
           </el-form>
@@ -273,6 +278,7 @@ const tokenEditorVisible = ref(false);
 const editingToken = ref(null);
 const offlineDir = ref('');
 const defaultOfflineDir = ref('');
+const dockerBundleDir = ref('');
 const savingOfflineDir = ref(false);
 
 const isRemote = computed(() => props.connection.mode === 'remote');
@@ -355,6 +361,7 @@ async function loadImageSettings() {
     const settings = await getImageLibrarySettings();
     offlineDir.value = settings.offlineDir || '';
     defaultOfflineDir.value = settings.defaultDir || '';
+    dockerBundleDir.value = settings.dockerBundleDir || '';
   } catch (error) {
     ElMessage.error(errorText(error));
   }
@@ -394,7 +401,8 @@ async function saveOfflineDir() {
     const settings = await saveImageLibrarySettings(dir);
     offlineDir.value = settings.offlineDir || dir;
     defaultOfflineDir.value = settings.defaultDir || defaultOfflineDir.value;
-    ElMessage.success('离线包保存目录已保存');
+    dockerBundleDir.value = settings.dockerBundleDir || '';
+    ElMessage.success('离线文件目录已保存');
   } catch (error) {
     ElMessage.error(errorText(error));
   } finally {

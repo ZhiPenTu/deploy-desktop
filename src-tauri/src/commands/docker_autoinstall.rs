@@ -11,7 +11,7 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 
 use super::docker_bundle::{
-    bundle_archive_is_complete, bundle_cache_path, download_docker_bundle_blocking,
+    bundle_archive_is_complete, bundle_cache_path_for_app, download_docker_bundle_blocking,
     upload_docker_bundle_with_progress, DockerBundleProgress, COMPOSE_VERSION, ENGINE_VERSION,
 };
 use super::docker_engine::{DockerInstallResult, DockerInstallStep};
@@ -53,6 +53,7 @@ pub struct DockerPredownloadResult {
 /// 提前下载：按目标架构把离线包下载到本机缓存，供之后无网络时的一键安装直接使用。
 #[tauri::command]
 pub async fn predownload_docker_bundle(
+    app: tauri::AppHandle,
     host: Option<String>,
     port: Option<u16>,
     user: Option<String>,
@@ -65,12 +66,22 @@ pub async fn predownload_docker_bundle(
         let sink: ProgressSink = Arc::new(move |progress: &DockerAutoInstallProgress| {
             let _ = on_event.send(progress.clone());
         });
-        predownload_docker_bundle_blocking(host, port, user, key_path, arch, engine_version, sink)
+        predownload_docker_bundle_blocking(
+            &app,
+            host,
+            port,
+            user,
+            key_path,
+            arch,
+            engine_version,
+            sink,
+        )
     })
     .await
 }
 
 pub(crate) fn predownload_docker_bundle_blocking(
+    app: &tauri::AppHandle,
     host: Option<String>,
     port: Option<u16>,
     user: Option<String>,
@@ -110,7 +121,7 @@ pub(crate) fn predownload_docker_bundle_blocking(
         downloaded: 0,
         total: 0,
     });
-    let archive = prepare_bundle(&arch, &version, &on_event)?;
+    let archive = prepare_bundle(app, &arch, &version, &on_event)?;
     let size = archive_size(&archive);
     on_event(&DockerAutoInstallProgress {
         stage: "done".to_string(),
@@ -128,6 +139,7 @@ pub(crate) fn predownload_docker_bundle_blocking(
 
 #[tauri::command]
 pub async fn install_docker_engine_auto(
+    app: tauri::AppHandle,
     host: Option<String>,
     port: Option<u16>,
     user: Option<String>,
@@ -142,6 +154,7 @@ pub async fn install_docker_engine_auto(
             let _ = on_event.send(progress.clone());
         });
         install_docker_engine_auto_blocking(
+            &app,
             host,
             port,
             user,
@@ -156,6 +169,7 @@ pub async fn install_docker_engine_auto(
 }
 
 pub(crate) fn install_docker_engine_auto_blocking(
+    app: &tauri::AppHandle,
     host: Option<String>,
     port: Option<u16>,
     user: Option<String>,
@@ -192,7 +206,7 @@ pub(crate) fn install_docker_engine_auto_blocking(
     let remote_media_dir = target.media_dir;
     let version = resolve_engine_version(engine_version.as_deref())?;
 
-    let archive = prepare_bundle(&arch, &version, &on_event)?;
+    let archive = prepare_bundle(app, &arch, &version, &on_event)?;
 
     match remote {
         Some(address) => {
@@ -400,8 +414,13 @@ fn resolve_requested_arch(chosen: Option<&str>, fallback: &str) -> Result<String
 }
 
 /// 复用本机已生成的离线包，缺失或不完整时重新下载。
-fn prepare_bundle(arch: &str, version: &str, on_event: &ProgressSink) -> Result<PathBuf, String> {
-    let archive = bundle_cache_path(arch, version)?;
+fn prepare_bundle(
+    app: &tauri::AppHandle,
+    arch: &str,
+    version: &str,
+    on_event: &ProgressSink,
+) -> Result<PathBuf, String> {
+    let archive = bundle_cache_path_for_app(app, arch, version)?;
     if let Some(directory) = archive.parent() {
         std::fs::create_dir_all(directory)
             .map_err(|error| format!("无法创建离线包缓存目录：{error}"))?;

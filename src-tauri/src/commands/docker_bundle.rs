@@ -80,10 +80,11 @@ pub struct DockerBundleResult {
 
 #[tauri::command]
 pub async fn list_docker_bundle_architectures(
+    app: tauri::AppHandle,
     online: Option<bool>,
 ) -> Result<DockerBundleCatalog, String> {
     crate::commands::blocking::run(move || {
-        list_docker_bundle_architectures_blocking(online.unwrap_or(false))
+        list_docker_bundle_architectures_blocking(&app, online.unwrap_or(false))
     })
     .await
 }
@@ -128,21 +129,20 @@ const SUPPORTED_ARCHES: [(&str, &str); 2] = [
     ("aarch64", "ARM64（aarch64）"),
 ];
 
-fn arch_entries(online: bool) -> (Vec<DockerBundleArch>, Vec<String>) {
+fn arch_entries(bundle_dir: &Path, online: bool) -> (Vec<DockerBundleArch>, Vec<String>) {
     let mut warnings = Vec::new();
     let mut entries = Vec::new();
     for (arch, label) in SUPPORTED_ARCHES {
-        for version in available_versions(arch, online, &mut warnings) {
-            entries.push(bundle_entry(arch, label, &version));
+        for version in available_versions(bundle_dir, arch, online, &mut warnings) {
+            entries.push(bundle_entry(bundle_dir, arch, label, &version));
         }
     }
     (entries, warnings)
 }
 
-fn bundle_entry(arch: &str, label: &str, version: &str) -> DockerBundleArch {
-    let cached = bundle_cache_path(arch, version)
-        .ok()
-        .filter(|path| bundle_archive_is_complete(path));
+fn bundle_entry(bundle_dir: &Path, arch: &str, label: &str, version: &str) -> DockerBundleArch {
+    let candidate = bundle_dir.join(format!("docker-bundle-{arch}-{version}.tgz"));
+    let cached = bundle_archive_is_complete(&candidate).then_some(candidate);
     DockerBundleArch {
         arch: arch.to_string(),
         label: label.to_string(),
@@ -160,7 +160,12 @@ fn bundle_entry(arch: &str, label: &str, version: &str) -> DockerBundleArch {
 }
 
 /// 在线版本列表 + 本机已下载版本；离线时只显示已下载与默认版本。
-fn available_versions(arch: &str, online: bool, warnings: &mut Vec<String>) -> Vec<String> {
+fn available_versions(
+    bundle_dir: &Path,
+    arch: &str,
+    online: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
     let mut versions: Vec<String> = Vec::new();
     if online {
         match linux_index_versions(arch) {
@@ -173,7 +178,7 @@ fn available_versions(arch: &str, online: bool, warnings: &mut Vec<String>) -> V
             }
         }
     }
-    versions.extend(cached_versions(arch));
+    versions.extend(cached_versions(bundle_dir, arch));
     versions.push(ENGINE_VERSION.to_string());
     versions.sort_by(|left, right| compare_versions(right, left));
     versions.dedup();
@@ -195,12 +200,9 @@ fn linux_index_versions(arch: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn cached_versions(arch: &str) -> Vec<String> {
-    let Ok(directory) = bundle_cache_dir() else {
-        return Vec::new();
-    };
+fn cached_versions(bundle_dir: &Path, arch: &str) -> Vec<String> {
     let prefix = format!("docker-bundle-{arch}-");
-    let Ok(entries) = fs::read_dir(&directory) else {
+    let Ok(entries) = fs::read_dir(bundle_dir) else {
         return Vec::new();
     };
     entries
@@ -226,7 +228,7 @@ fn is_valid_version(version: &str) -> bool {
             .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
 }
 
-/// 提前下载与一键安装共用的默认离线包位置。
+/// 旧版系统缓存目录，用于平滑迁移已下载的 Docker 离线包。
 pub(crate) fn bundle_cache_dir() -> Result<PathBuf, String> {
     let base = dirs::cache_dir()
         .or_else(dirs::data_dir)
@@ -235,17 +237,74 @@ pub(crate) fn bundle_cache_dir() -> Result<PathBuf, String> {
     Ok(base.join("deploy-desktop").join("docker-bundles"))
 }
 
+#[cfg(test)]
 pub(crate) fn bundle_cache_path(arch: &str, version: &str) -> Result<PathBuf, String> {
     Ok(bundle_cache_dir()?.join(format!("docker-bundle-{arch}-{version}.tgz")))
 }
 
-fn list_docker_bundle_architectures_blocking(online: bool) -> Result<DockerBundleCatalog, String> {
+/// 与离线镜像包统一存放的 Docker 环境离线包目录，并自动迁移旧缓存目录中的完整文件。
+pub(crate) fn bundle_cache_dir_for_app(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let target = super::image_library::effective_docker_bundle_dir(app);
+    migrate_legacy_bundles(&target);
+    Ok(target)
+}
+
+pub(crate) fn bundle_cache_path_for_app(
+    app: &tauri::AppHandle,
+    arch: &str,
+    version: &str,
+) -> Result<PathBuf, String> {
+    Ok(bundle_cache_dir_for_app(app)?.join(format!("docker-bundle-{arch}-{version}.tgz")))
+}
+
+fn migrate_legacy_bundles(target_dir: &Path) {
+    let Ok(legacy_dir) = bundle_cache_dir() else {
+        return;
+    };
+    if legacy_dir == target_dir || !legacy_dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&legacy_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let source = entry.path();
+        if !source.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !(name.starts_with("docker-bundle-") && name.ends_with(".tgz")) {
+            continue;
+        }
+        if !bundle_archive_is_complete(&source) {
+            continue;
+        }
+        let dest = target_dir.join(&name);
+        if dest.exists() {
+            continue;
+        }
+        if fs::create_dir_all(target_dir).is_err() {
+            return;
+        }
+        if fs::rename(&source, &dest).is_err() {
+            if fs::copy(&source, &dest).is_ok() {
+                let _ = fs::remove_file(&source);
+            }
+        }
+    }
+}
+
+fn list_docker_bundle_architectures_blocking(
+    app: &tauri::AppHandle,
+    online: bool,
+) -> Result<DockerBundleCatalog, String> {
     let default_arch = if std::env::consts::ARCH == "aarch64" {
         "aarch64"
     } else {
         "x86_64"
     };
-    let (architectures, warnings) = arch_entries(online);
+    let bundle_dir = bundle_cache_dir_for_app(app)?;
+    let (architectures, warnings) = arch_entries(&bundle_dir, online);
     if architectures.is_empty() {
         return Err("未能获取可用的 Docker 离线包版本列表，请检查网络后重试".to_string());
     }
@@ -253,18 +312,9 @@ fn list_docker_bundle_architectures_blocking(online: bool) -> Result<DockerBundl
         architectures,
         default_arch: default_arch.to_string(),
         default_version: ENGINE_VERSION.to_string(),
-        download_dir: download_dir(),
+        download_dir: bundle_dir.display().to_string(),
         warnings,
     })
-}
-
-fn download_dir() -> String {
-    dirs::download_dir()
-        .or_else(dirs::document_dir)
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .to_string_lossy()
-        .to_string()
 }
 
 fn is_supported_arch(arch: &str) -> bool {
@@ -745,7 +795,7 @@ mod tests {
 
     #[test]
     fn catalog_lists_both_architectures_with_cache_state() {
-        let (entries, _warnings) = arch_entries(false);
+        let (entries, _warnings) = arch_entries(&std::env::temp_dir(), false);
         assert!(entries.iter().any(|entry| entry.arch == "x86_64"));
         assert!(entries.iter().any(|entry| entry.arch == "aarch64"));
         assert!(entries
