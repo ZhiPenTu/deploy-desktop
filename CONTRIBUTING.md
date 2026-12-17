@@ -73,6 +73,20 @@ npx tauri build --bundles appimage,deb  # Linux
 
 Tauri 会先构建前端，安装包位于 `src-tauri/target/release/bundle/`。PR 检查与发布流程均构建 macOS Apple Silicon、Windows 和 Linux；不再构建 macOS Intel 安装包。
 
+### Linux 便携版（兼容方德 5.0 / Debian 11 等旧基线系统）
+
+Tauri 2 在 Linux 上依赖 `webkit2gtk-4.1` 和 `libsoup-3.0`，且 Ubuntu 22.04 编译产物的 glibc 基线（2.35）高于方德桌面 5.0 / Debian 11（glibc 2.31）。在 Ubuntu 22.04 上编出二进制后，可执行以下脚本打包自包含运行时（内含配套 glibc、WebKitGTK 4.1 和 Mesa 软件渲染驱动）：
+
+```bash
+bash scripts/build-linux-portable.sh
+```
+
+产物位于 `src-tauri/target/release/bundle/portable/`：
+- `DeployCabin_<version>_amd64_portable.AppImage`：单文件便携版，赋执行权限即可运行。
+- `DeployCabin_<version>_amd64_portable.deb`：使用 `xz` 压缩的自包含安装包，安装到 `/opt/deploycabin/` 并注册桌面图标，兼容 Debian 11 / 方德 5.0 的 `dpkg`。
+
+CI 构建流程（[build-desktop.yml](.github/workflows/build-desktop.yml)）与标签发布流程（[release-desktop.yml](.github/workflows/release-desktop.yml)）均已自动包含该步骤。
+
 ### macOS 开发版
 
 直接双击一个手工拼装的 `.app` 时，如果签名之后又覆盖了 `Contents/MacOS` 里的可执行文件，macOS 的 taskgated 会在启动瞬间以 `Code Signature Invalid` 直接杀掉进程（崩溃报告为 `SIGKILL (Code Signature Invalid)`）。因此开发版应用统一用脚本生成，脚本会先写入全部文件，最后再做 ad-hoc 签名并校验：

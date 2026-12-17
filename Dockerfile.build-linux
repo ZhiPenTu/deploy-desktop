@@ -12,8 +12,10 @@ RUN sed -i 's@//archive.ubuntu.com/@//mirrors.aliyun.com/@g' /etc/apt/sources.li
     sed -i 's@//security.ubuntu.com/@//mirrors.aliyun.com/@g' /etc/apt/sources.list && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-        curl wget file build-essential pkg-config libssl-dev \
+        curl wget file binutils build-essential pkg-config libssl-dev \
         libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+        libgl1-mesa-dri libegl1-mesa libegl-mesa0 patchelf \
+        fcitx-frontend-gtk3 fcitx5-frontend-gtk3 ibus-gtk3 \
         ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 

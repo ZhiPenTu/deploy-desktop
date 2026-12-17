@@ -46,11 +46,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential \
+            file \
+            binutils \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             libxdo-dev \
             libssl-dev \
             librsvg2-dev \
+            libgl1-mesa-dri \
+            libegl1-mesa \
+            libegl-mesa0 \
+            fcitx-frontend-gtk3 \
+            fcitx5-frontend-gtk3 \
+            ibus-gtk3 \
             patchelf
 
       - name: Install npm dependencies
@@ -76,3 +84,17 @@ jobs:
           prerelease: false
           includeUpdaterJson: true
           args: ${{ matrix.args }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
+
+      - name: Build portable Linux packages (NFSDesktop / Debian 11+)
+        if: runner.os == 'Linux'
+        run: bash scripts/build-linux-portable.sh
+
+      - name: Upload portable Linux packages to release
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.ref_name }}" \
+            src-tauri/target/release/bundle/portable/*.deb \
+            src-tauri/target/release/bundle/portable/*.AppImage \
+            --clobber
