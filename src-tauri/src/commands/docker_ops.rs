@@ -382,8 +382,62 @@ pub async fn get_containers_status() -> Result<Vec<ContainerStatusItem>, String>
     crate::commands::blocking::run(move || get_containers_status_blocking()).await
 }
 
+fn discover_local_project_containers(install_dir: &str) -> Vec<(String, String)> {
+    let target = super::projects::derive_install_dir_from_working_dir(install_dir);
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let output = super::docker_setup::docker_command()
+        .args([
+            "ps",
+            "-a",
+            "--format",
+            "{{.Names}}\t{{.Label \"com.docker.compose.service\"}}\t{{.Label \"com.docker.compose.project.working_dir\"}}",
+        ])
+        .output();
+    let Ok(out) = output else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let norm = |value: &str| {
+        let clean = super::projects::derive_install_dir_from_working_dir(value)
+            .replace('\\', "/");
+        if cfg!(windows) {
+            clean.to_ascii_lowercase()
+        } else {
+            clean
+        }
+    };
+    let expected = norm(&target);
+    let mut items = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let name = fields[0].trim().trim_start_matches('/');
+        let service = fields[1].trim();
+        let working_dir = fields[2].trim();
+        if name.is_empty() || working_dir.is_empty() {
+            continue;
+        }
+        if norm(working_dir) == expected {
+            let service_key = if service.is_empty() { name } else { service };
+            items.push((name.to_string(), service_key.to_string()));
+        }
+    }
+    items
+}
+
 pub(crate) fn get_containers_status_blocking() -> Result<Vec<ContainerStatusItem>, String> {
-    let target_containers = super::profile::deployment_profile().container_entries();
+    let mut target_containers = super::profile::deployment_profile().container_entries();
+    if target_containers.is_empty() {
+        if let Some(project) = super::projects::active_project() {
+            target_containers = discover_local_project_containers(&project.install_dir);
+        }
+    }
 
     let mut results = Vec::new();
 

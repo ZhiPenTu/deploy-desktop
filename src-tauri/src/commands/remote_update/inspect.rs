@@ -287,6 +287,35 @@ printf 'CONTAINER|%s|%s|%s|%s|%s|%s\n' "$c" "$state" "$health" "$image" "$status
     )
 }
 
+/// 未绑定本机交付包时（例如跨电脑导入的项目），按部署目录标签自动发现目标机上的容器状态。
+fn working_dir_containers_probe(install_dir: &str) -> String {
+    let root = install_dir.trim().trim_end_matches('/');
+    if root.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"ROOT={root}
+DEPLOY="$ROOT/deploy"
+docker ps -a --format '{{{{.Names}}}}|{{{{.Label "com.docker.compose.project.working_dir"}}}}' 2>/dev/null | while IFS='|' read -r c wd; do
+  [ -n "$c" ] || continue
+  wd="${{wd%/}}"
+  if [ "$wd" != "$ROOT" ] && [ "$wd" != "$DEPLOY" ]; then continue; fi
+  info=$(docker inspect --format '{{{{.State.Status}}}}|{{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{else}}}}none{{{{end}}}}|{{{{.Config.Image}}}}' "$c" 2>/dev/null || echo "missing|none|")
+  state=${{info%%|*}}
+  rest=${{info#*|}}
+  health=${{rest%%|*}}
+  image=${{rest#*|}}
+  line=$(docker ps -a --filter "name=^${{c}}$" --format '{{{{.Status}}}}|{{{{.Ports}}}}' 2>/dev/null | head -1)
+  status_text=${{line%%|*}}
+  ports=${{line#*|}}
+  if [ "$ports" = "$line" ]; then ports=""; fi
+  printf 'CONTAINER|%s|%s|%s|%s|%s|%s\n' "$c" "$state" "$health" "$image" "$status_text" "$ports"
+done
+"#,
+        root = shell_quote(root)
+    )
+}
+
 fn parse_record(raw: &str) -> Option<DeployedRecord> {
     let start = raw.find("RECORD_BEGIN")?;
     let rest = &raw[start + "RECORD_BEGIN".len()..];
@@ -368,6 +397,8 @@ pub(super) fn inspect_remote_deployment_inner(
         for service in &bundle.descriptor.runtime.services {
             script.push_str(&container_probe(&bundle.container_name(&service.key)));
         }
+    } else {
+        script.push_str(&working_dir_containers_probe(install_dir));
     }
     let output = run_ssh_script(host, port, user, key, &script)
         .map_err(|e| format!("连接目标机失败: {e}"))?;
