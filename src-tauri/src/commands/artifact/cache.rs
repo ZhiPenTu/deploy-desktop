@@ -111,7 +111,7 @@ fn migrate_legacy_bundles(legacy_root: &Path, target_root: &Path) {
     static MIGRATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _guard = MIGRATE_LOCK.get_or_init(|| Mutex::new(())).lock();
 
-    if legacy_root == target_root || !legacy_root.is_dir() {
+    if legacy_root == target_root || target_root.starts_with(legacy_root) || !legacy_root.is_dir() {
         return;
     }
     migrate_dir_merge(legacy_root, target_root);

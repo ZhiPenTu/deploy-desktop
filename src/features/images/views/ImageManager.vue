@@ -195,10 +195,11 @@ const busyLocal = computed(
 );
 const progressDialogStatus = computed(() => {
   if (busyLocal.value) return '';
-  if (resultTitle.value.includes('失败') || /失败\s*[1-9]/.test(resultTitle.value)) {
+  const title = resultTitle.value || '';
+  if (/失败\s*[1-9]/.test(title) || (!/失败\s*0/.test(title) && title.includes('失败'))) {
     return 'exception';
   }
-  return currentPercent.value >= 100 || resultLog.value ? 'success' : '';
+  return currentPercent.value >= 100 || resultLog.value || title ? 'success' : '';
 });
 const progressSummaryType = computed(() => {
   if (progressDialogStatus.value === 'exception') return 'warning';
@@ -212,7 +213,7 @@ const selectedImages = computed(() => imageSelection.value);
 const selectedPackages = computed(() => packageSelection.value);
 const currentPercent = computed(() => {
   if (!progress.value.length) {
-    return 0;
+    return !busyLocal.value && progressDialogStatus.value === 'success' ? 100 : 0;
   }
   return progress.value[progress.value.length - 1].percent;
 });
@@ -308,6 +309,7 @@ const openPullDialog = async () => {
 };
 
 const runPull = async (payload) => {
+  pullDialogVisible.value = false;
   pulling.value = true;
   progress.value = [];
   resultLog.value = '';
@@ -321,7 +323,6 @@ const runPull = async (payload) => {
     resultLog.value = output;
     resultTitle.value = `已拉取 ${payload.resolved}`;
     ElMessage.success('镜像拉取完成');
-    pullDialogVisible.value = false;
     await loadImages();
   } catch (error) {
     resultLog.value = errorText(error);

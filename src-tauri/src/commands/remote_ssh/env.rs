@@ -526,7 +526,24 @@ pub(crate) fn remote_compose_file(
         .collect::<Vec<_>>()
         .join(" ");
     let script = format!(
-        "DEPLOY={deploy}\ncd -- \"$DEPLOY\" 2>/dev/null || exit 0\nfor candidate in {list}; do\n  if [ -f \"$candidate\" ]; then printf '%s' \"$candidate\"; exit 0; fi\ndone\n",
+        r#"DEPLOY={deploy}
+cd -- "$DEPLOY" 2>/dev/null || exit 0
+for rec in ".deploy-desktop/deployed.json" "../.deploy-desktop/deployed.json"; do
+  if [ -f "$rec" ]; then
+    STORED=$(sed -n 's/.*"effectiveCompose"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$rec" | head -n 1)
+    case "$STORED" in
+      ""|/*|..|../*|*/../*) ;;
+      *)
+        if [ -f "$STORED" ]; then printf '%s' "$STORED"; exit 0; fi
+        if [ -f "../$STORED" ]; then printf '%s' "../$STORED"; exit 0; fi
+        ;;
+    esac
+  fi
+done
+for candidate in {list}; do
+  if [ -f "$candidate" ]; then printf '%s' "$candidate"; exit 0; fi
+done
+"#,
         deploy = shell_quote(deploy_dir),
         list = list
     );
@@ -540,6 +557,46 @@ pub(crate) fn remote_compose_file(
     } else {
         Some(path)
     }
+}
+
+/// 在远端通过 `docker compose config --format json` 输出配置，并在 Rust 侧精确解析顶层项目名。
+fn resolve_remote_compose_project_name(
+    host: &str,
+    port: u16,
+    user: &str,
+    key: Option<&str>,
+    deploy_dir: &str,
+    candidates: &[String],
+) -> Option<String> {
+    let compose = remote_compose_file(host, port, user, key, deploy_dir, candidates)?;
+    let script = format!(
+        r#"DEPLOY={deploy}
+cd -- "$DEPLOY" 2>/dev/null || exit 0
+COMPOSE_FILE={compose}
+[ -f "$COMPOSE_FILE" ] || exit 0
+ENV_ARGS=()
+for candidate in "../.env" "../.env.local" ".env" ".env.local"; do
+  if [ -f "$candidate" ]; then
+    ENV_ARGS+=(--env-file "$candidate")
+  fi
+done
+if docker compose version >/dev/null 2>&1; then
+  docker compose "${{ENV_ARGS[@]}}" -f "$COMPOSE_FILE" config --format json 2>/dev/null || true
+fi
+"#,
+        deploy = shell_quote(deploy_dir),
+        compose = shell_quote(&compose),
+    );
+    let output = run_ssh_script(host, port, user, key, &script).ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    doc.get("name")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(String::from)
 }
 
 pub(crate) fn remote_compose_action(
@@ -615,13 +672,20 @@ pub(crate) fn remote_compose_action(
         target: "compose",
         "远程 Compose 操作：动作={action} 目标={user}@{host}:{port} 目录={deploy_dir} 服务={target_service}"
     );
+    let resolved_project_name = if matches!(action, "remove_volumes" | "remove_networks") {
+        resolve_remote_compose_project_name(host, port, user, key, deploy_dir, &unique)
+    } else {
+        None
+    };
+    let project_line = match resolved_project_name.as_deref() {
+        Some(name) => format!("PROJECT={}\n", shell_quote(name)),
+        None => r#"PROJECT=$(basename "$(dirname "$(readlink -f "$COMPOSE_FILE" 2>/dev/null || echo "$COMPOSE_FILE")")")
+"#
+        .to_string(),
+    };
     let run_block = match action {
-        "remove_volumes" => r#"if docker compose version >/dev/null 2>&1; then
-  PROJECT=$(docker compose "${ENV_ARGS[@]}" "${COMPOSE_ARGS[@]}" config --format json 2>/dev/null | sed -n 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-else
-  PROJECT=$(basename "$(dirname "$(readlink -f "$COMPOSE_FILE" 2>/dev/null || echo "$COMPOSE_FILE")")")
-fi
-if [ -z "$PROJECT" ]; then
+        "remove_volumes" => format!(
+            r#"{project_line}if [ -z "$PROJECT" ]; then
   echo "无法解析当前 Compose 项目名称" >&2
   exit 4
 fi
@@ -639,14 +703,10 @@ if ! ERR=$(docker volume rm $VOLS 2>&1 >/dev/null); then
   fi
   exit 5
 fi
-echo "已删除 ${COUNT} 个项目数据卷""#
-            .to_string(),
-        "remove_networks" => r#"if docker compose version >/dev/null 2>&1; then
-  PROJECT=$(docker compose "${ENV_ARGS[@]}" "${COMPOSE_ARGS[@]}" config --format json 2>/dev/null | sed -n 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-else
-  PROJECT=$(basename "$(dirname "$(readlink -f "$COMPOSE_FILE" 2>/dev/null || echo "$COMPOSE_FILE")")")
-fi
-if [ -z "$PROJECT" ]; then
+echo "已删除 ${{COUNT}} 个项目数据卷""#
+        ),
+        "remove_networks" => format!(
+            r#"{project_line}if [ -z "$PROJECT" ]; then
   echo "无法解析当前 Compose 项目名称" >&2
   exit 4
 fi
@@ -664,8 +724,8 @@ if ! ERR=$(docker network rm $NETS 2>&1 >/dev/null); then
   fi
   exit 5
 fi
-echo "已删除 ${COUNT} 个项目网络""#
-            .to_string(),
+echo "已删除 ${{COUNT}} 个项目网络""#
+        ),
         _ => format!(
             r#"if docker compose version >/dev/null 2>&1; then
   docker compose "${{ENV_ARGS[@]}}" "${{COMPOSE_ARGS[@]}}" {action_arg}

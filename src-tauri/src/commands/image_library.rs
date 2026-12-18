@@ -665,7 +665,10 @@ fn copy_dir_no_symlinks(src: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 fn move_dir_contents(src: &Path, dst: &Path) -> bool {
-    if src == dst || !src.is_dir() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if src == dst || dst.starts_with(src) || !src.is_dir() {
         return true;
     }
     if !dst.exists() {
@@ -715,10 +718,12 @@ fn move_dir_contents(src: &Path, dst: &Path) -> bool {
         if fs::rename(&from, &to).is_ok() {
             continue;
         }
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let staging = dst.join(format!(
-            ".migrating-{}-{}",
+            ".migrating-{}-{}-{}",
             name.to_string_lossy(),
-            std::process::id()
+            std::process::id(),
+            seq
         ));
         if meta.is_dir() {
             let _ = fs::remove_dir_all(&staging);
@@ -743,7 +748,11 @@ fn move_dir_contents(src: &Path, dst: &Path) -> bool {
 }
 
 fn migrate_legacy_root_dir(legacy_root: &Path, new_root: &Path) -> bool {
-    if legacy_root == new_root || !legacy_root.is_dir() {
+    use std::sync::{Mutex, OnceLock};
+    static MIGRATE_ROOT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = MIGRATE_ROOT_LOCK.get_or_init(|| Mutex::new(())).lock();
+
+    if legacy_root == new_root || new_root.starts_with(legacy_root) || !legacy_root.is_dir() {
         return true;
     }
     let mappings = [

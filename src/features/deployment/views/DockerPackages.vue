@@ -195,6 +195,7 @@ async function openDownloadDir(dir) {
 async function loadLocalBundles() {
   const requestId = ++loadRequestId;
   lastLoadSource.value = 'local';
+  loadingRemote.value = false;
   loadingLocal.value = true;
   bundleError.value = '';
   try {
@@ -224,6 +225,7 @@ async function loadLocalBundles() {
 async function loadRemoteBundles() {
   const requestId = ++loadRequestId;
   lastLoadSource.value = 'remote';
+  loadingLocal.value = false;
   loadingRemote.value = true;
   bundleError.value = '';
   try {

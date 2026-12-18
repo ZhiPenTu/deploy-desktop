@@ -26,7 +26,7 @@ pub(crate) fn install_remote_docker_engine_with_sudo_blocking(
 
     let sudo_prefix = match sudo_password.filter(|value| !value.is_empty()) {
         Some(pwd) => format!(
-            "SUDO_PASS_FILE=$(mktemp /tmp/.deploy-sudo-XXXXXX)\nchmod 600 \"$SUDO_PASS_FILE\"\nprintf '%s\\n' {} > \"$SUDO_PASS_FILE\"\nexport SUDO_PASS_FILE\n",
+            "SUDO_PASS_FILE=$(mktemp /tmp/.deploy-sudo-XXXXXX)\ntrap 'rm -f \"$SUDO_PASS_FILE\"' EXIT INT TERM HUP\nchmod 600 \"$SUDO_PASS_FILE\"\nprintf '%s\\n' {} > \"$SUDO_PASS_FILE\"\nexport SUDO_PASS_FILE\n",
             shell_quote(&pwd)
         ),
         None => String::new(),

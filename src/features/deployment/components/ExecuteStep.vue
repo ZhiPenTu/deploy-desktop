@@ -14,7 +14,7 @@
       "
       :description="
         transactionNeedsManual
-          ? `现场已保留：${transaction?.snapshotDir || '事务快照目录'}。请按恢复错误排查后人工恢复，系统不会重复自动恢复。`
+          ? `请联系工程师完成人工恢复，现场已保留：${transaction?.snapshotDir || '事务快照目录'}。请按恢复错误排查后人工恢复，系统不会重复自动恢复。`
           : transaction?.error
           ? `失败原因：${transaction.error}`
           : '可以恢复部署前的版本和业务数据。'
@@ -138,10 +138,10 @@
       <el-button :disabled="busy" @click="emit('previous')"> 上一步 </el-button>
       <div class="input-row wrap">
         <el-button
-          v-if="!executing && (result || diagnostics)"
+          v-if="!executing && (result || diagnostics || transactionNeedsManual)"
           @click="deployDialogVisible = true"
         >
-          查看执行结果
+          {{ transactionNeedsManual && !result && !diagnostics ? '查看人工恢复指引' : '查看执行结果' }}
         </el-button>
         <el-button
           v-if="transactionBlocked && !transactionNeedsManual"
@@ -168,9 +168,15 @@
 
     <TaskProgressDialog
       v-model:visible="deployDialogVisible"
-      :title="executing ? '正在部署完整版本' : resultTitle"
+      :title="
+        executing
+          ? '正在部署完整版本'
+          : recoveringTransaction
+            ? '正在恢复上一版本'
+            : resultTitle
+      "
       width="700px"
-      :running="executing"
+      :running="executing || recoveringTransaction"
       :percent="executing ? progressPercent : result?.success ? 100 : progressPercent"
       :status="deployDialogStatus"
       :stage-text="deployStageText"

@@ -46,7 +46,7 @@
       v-model:visible="writeDialogVisible"
       :title="exporting ? '正在写入 USB' : '写入结果'"
       :running="exporting"
-      :percent="progress?.percent ?? (exporting ? 0 : 100)"
+      :percent="progress?.percent ?? (exporting || writeDialogStatus === 'exception' ? 0 : 100)"
       :status="writeDialogStatus"
       :stage-text="writeStageText"
       :summary="exporting ? '' : writeSummary"

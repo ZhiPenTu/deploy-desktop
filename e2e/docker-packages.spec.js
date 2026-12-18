@@ -1,16 +1,17 @@
 import { expect, test } from '@playwright/test';
 import { useDesktopBackend } from './support/desktop.js';
 
-test('Docker 环境离线包页面列出 Linux 版本并下载指定版本', async ({ page }) => {
+test('系统环境与离线包页面列出 Linux 版本并下载指定版本', async ({ page }) => {
   const problems = [];
   page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
 
   await useDesktopBackend(page, { hosts: [], projects: [] });
   await page.goto('/');
-  await page.locator('.nav-menu .nav-item', { hasText: 'Docker 环境离线包' }).click();
+  await page.locator('.nav-menu .nav-item', { hasText: '系统环境与离线包' }).click();
 
-  await expect(page.locator('.page-title')).toHaveText('Docker 环境离线包');
+  await expect(page.locator('.page-title')).toHaveText('系统环境与离线包');
   const linuxTable = page.locator('.section-card', { hasText: 'Linux 一体安装包' });
+  await page.getByRole('button', { name: '获取在线版本' }).click();
   await expect(linuxTable.locator('.el-table__row')).toHaveCount(2);
   await expect(linuxTable).toContainText('27.5.1');
   await expect(linuxTable).not.toContainText('24.0.9');
@@ -24,8 +25,10 @@ test('Docker 环境离线包页面列出 Linux 版本并下载指定版本', asy
   const row = linuxTable.locator('.el-table__row', { hasText: '27.5.1' }).first();
   await row.getByRole('button', { name: '下载', exact: true }).click();
 
-  await expect(linuxTable).toContainText('Docker 27.5.1 已下载');
-  await expect(linuxTable.locator('.download-status .el-progress')).toBeVisible();
+  const progressDialog = page.locator('.el-dialog').filter({ hasText: 'Docker 27.5.1 已下载' });
+  await expect(progressDialog).toBeVisible();
+  await expect(progressDialog.locator('.el-progress')).toBeVisible();
+  await progressDialog.getByRole('button', { name: '关闭' }).click();
   await expect(row.getByRole('button', { name: '重新下载' })).toBeVisible();
 
   await linuxTable.getByRole('button', { name: '打开文件位置' }).click();

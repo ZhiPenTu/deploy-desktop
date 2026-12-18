@@ -98,7 +98,7 @@ test('写入 USB 会带上选中的交付包与镜像包，并刷新介质内容
   await openUsbPage(page);
   const bundleTable = page.locator('.usb-write .usb-card', { hasText: '本机交付包' });
   const packageTable = page.locator('.usb-write .usb-card', { hasText: '本机离线镜像包' });
-  await expect(bundleTable).toContainText('演示产品');
+  await expect(bundleTable).toContainText('demo');
   await expect(packageTable).toContainText(offlinePackage.name);
 
   await bundleTable.locator('tbody tr').first().locator('.el-checkbox').click();
@@ -108,7 +108,9 @@ test('写入 USB 会带上选中的交付包与镜像包，并刷新介质内容
   await expect(page.locator('.el-message-box')).toContainText(mediaRoot);
   await page.locator('.el-message-box__btns .el-button--primary').click();
 
-  await expect(page.getByText('已写入 2 项到 USB 介质')).toBeVisible();
+  const writeResultDialog = page.getByRole('dialog', { name: '写入结果' });
+  await expect(writeResultDialog.getByText('已写入 2 项到 USB 介质')).toBeVisible();
+  await writeResultDialog.getByRole('button', { name: '关闭' }).click();
   const calls = await page.evaluate(() =>
     window.__deployTestCalls
       .filter((item) => item.command === 'export_usb_media')
@@ -135,7 +137,7 @@ test('写入 USB 会带上选中的交付包与镜像包，并刷新介质内容
   await expect(page.locator('.summary-meta')).toContainText('镜像包 1 个');
   await page.locator('.el-tabs__item', { hasText: '从 USB 读取' }).click();
   const readTable = page.locator('.usb-read .usb-table');
-  await expect(readTable).toContainText('演示产品');
+  await expect(readTable).toContainText('demo');
   await expect(readTable).toContainText(offlinePackage.name);
 });
 
@@ -183,10 +185,12 @@ test('从 USB 复制镜像包到离线目录并提示结果', async ({ page }) =
   });
 
   await openUsbPage(page, 'read');
-  await page.getByRole('button', { name: '复制到离线目录' }).click();
+  await page.getByRole('button', { name: '复制到镜像目录' }).click();
 
   await expect(page.locator('.el-message__content', { hasText: '已复制到离线包目录' })).toBeVisible();
-  await expect(page.locator('.usb-read .el-alert')).toContainText(`${offlineDir}/registry.demo`);
+  await expect(page.locator('.el-dialog').filter({ hasText: '执行结果' })).toContainText(
+    `${offlineDir}/registry.demo`
+  );
   const calls = await page.evaluate(() =>
     window.__deployTestCalls
       .filter((item) => item.command === 'import_usb_image')
@@ -230,7 +234,7 @@ test('所选目录直接识别原始交付包并带入部署向导', async ({ pa
   await page.locator('.header-actions').getByRole('button', { name: '选择介质目录' }).click();
   await expect(page.locator('.media-summary .path-text')).toHaveText(mediaDir);
   await expect(page.locator('.el-tabs__item.is-active')).toHaveText('从 USB 读取');
-  await expect(page.locator('.usb-read .usb-table')).toContainText('演示制品');
+  await expect(page.locator('.usb-read .usb-table')).toContainText('demo');
   await expect(page.locator('.usb-read .usb-table')).toContainText(version);
   await expect(page.locator('.summary-hint')).toHaveCount(0);
 

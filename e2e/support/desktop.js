@@ -193,6 +193,13 @@ export async function useDesktopBackend(
               sizeBytes: 623748528,
               sha256: 'test-digest'
             };
+          case 'list_local_docker_bundles':
+            return [];
+          case 'fix_local_docker_permission':
+            return {
+              readyNow: true,
+              message: '已授予当前用户 Docker 访问权限，无需重新登录，可立即继续操作。'
+            };
           case 'list_docker_bundle_architectures': {
             const allVersions = ['27.5.1', '24.0.9'];
             const architectures = [];
@@ -427,7 +434,11 @@ export async function useDesktopBackend(
               items: state.releases.map((item) => ({ ...item }))
             };
           case 'get_image_library_settings':
-            return { offlineDir: state.offlineDir };
+            return {
+              offlineDir: state.offlineDir,
+              dockerBundleDir: '/tmp/downloads',
+              artifactDir: '/tmp/artifacts'
+            };
           case 'list_local_docker_images':
             return state.images.map((item) => ({ ...item }));
           case 'download_docker_offline_package':

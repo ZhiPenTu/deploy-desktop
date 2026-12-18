@@ -250,7 +250,7 @@ pub(crate) fn install_docker_engine_auto_blocking(
             });
             let resolved_sudo = sudo_password
                 .filter(|value| !value.is_empty())
-                .or_else(|| super::connections::saved_password_for_remote(app, address, &user));
+                .or_else(|| super::connections::saved_password_for_remote(app, address, port, &user));
             let result = crate::commands::remote_ssh::install_remote_docker_engine_with_sudo_blocking(
                 address.to_string(),
                 port,

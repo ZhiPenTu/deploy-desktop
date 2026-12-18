@@ -44,7 +44,7 @@ test('没有制品源时提示前往设置', async ({ page }) => {
   page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
 
   await page.goto('/');
-  await page.locator('.nav-menu .nav-item', { hasText: '制品中心' }).click();
+  await page.locator('.nav-menu .nav-item', { hasText: '制品与离线包' }).click();
 
   const empty = page.locator('.empty-panel');
   await expect(empty).toBeVisible();
@@ -61,7 +61,7 @@ test('制品源列表进入版本页后展示概览与版本明细', async ({ pa
   page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
 
   await page.goto('/');
-  await page.locator('.nav-menu .nav-item', { hasText: '制品中心' }).click();
+  await page.locator('.nav-menu .nav-item', { hasText: '制品与离线包' }).click();
 
   const sourceCard = page.locator('.source-card');
   await expect(sourceCard.locator('.el-table__row')).toHaveCount(1);
@@ -101,7 +101,7 @@ test('制品源列表进入版本页后展示概览与版本明细', async ({ pa
 
   await page.getByRole('button', { name: '返回制品源列表' }).click();
   await expect(page.locator('.source-card')).toBeVisible();
-  await expect(page.getByRole('heading', { name: '选择制品源' })).toBeVisible();
+  await expect(page.locator('.page-title')).toHaveText('制品与离线包');
 
   expect(problems).toEqual([]);
 });
@@ -175,7 +175,7 @@ test('版本详情的部署配置对话框展示镜像、服务与配置内容',
   page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
 
   await page.goto('/');
-  await page.locator('.nav-menu .nav-item', { hasText: '制品中心' }).click();
+  await page.locator('.nav-menu .nav-item', { hasText: '制品与离线包' }).click();
   await page.locator('.source-card').getByRole('button', { name: '查看制品' }).click();
 
   const versions = page.locator('.versions-card');
@@ -217,7 +217,7 @@ test('下载和查看版本详情均不解压原始压缩包', async ({ page }) 
   page.on('pageerror', (error) => problems.push(`未捕获异常：${error.message}`));
 
   await page.goto('/');
-  await page.locator('.nav-menu .nav-item', { hasText: '制品中心' }).click();
+  await page.locator('.nav-menu .nav-item', { hasText: '制品与离线包' }).click();
   await page.locator('.source-card').getByRole('button', { name: '查看制品' }).click();
 
   const versions = page.locator('.versions-card');
@@ -261,7 +261,7 @@ test('切换制品源时进行中的下载仍归属原制品源', async ({ page 
       return invoke(command, args, options);
     };
   });
-  await page.locator('.nav-menu .nav-item', { hasText: '制品中心' }).click();
+  await page.locator('.nav-menu .nav-item', { hasText: '制品与离线包' }).click();
   await page.getByRole('button', { name: flowSource.name, exact: true }).click();
   const download = page.locator('.versions-card').getByRole('button', { name: '下载', exact: true });
   await download.click();

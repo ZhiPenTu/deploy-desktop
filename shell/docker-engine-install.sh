@@ -28,6 +28,18 @@ fail() {
   exit "${3:-1}"
 }
 
+TMP=
+cleanup() {
+  if [ -n "$TMP" ]; then
+    rm -rf "$TMP"
+  fi
+  if [ -n "${SUDO_PASS_FILE:-}" ]; then
+    rm -f "$SUDO_PASS_FILE"
+  fi
+  return 0
+}
+trap cleanup EXIT INT TERM HUP
+
 [ -d "$ENGINE_DIR" ] || fail 0 "未找到离线安装目录: $ENGINE_DIR。请改用一键安装，或先把离线包上传到该目录" 3
 
 # 兼容调用方传入介质根目录、实际内容在 docker-engine 子目录的情况。
@@ -64,8 +76,14 @@ as_root() {
       sudo -n "$@"
       ;;
     passfile)
-      sudo -n true >/dev/null 2>&1 || sudo -S -p '' -v < "$SUDO_PASS_FILE" >/dev/null 2>&1
-      sudo -n "$@"
+      if sudo -n true >/dev/null 2>&1; then
+        sudo -n "$@"
+      elif [ "${1:-}" = "tee" ]; then
+        sudo -S -p '' -v < "$SUDO_PASS_FILE" >/dev/null 2>&1
+        sudo -n "$@"
+      else
+        sudo -S -p '' "$@" < "$SUDO_PASS_FILE"
+      fi
       ;;
   esac
 }
@@ -78,18 +96,6 @@ for candidate in "$ENGINE_DIR"/docker-*.tgz "$ENGINE_DIR"/docker-*.tar.gz; do
     break
   fi
 done
-
-TMP=
-cleanup() {
-  if [ -n "$TMP" ]; then
-    rm -rf "$TMP"
-  fi
-  if [ -n "${SUDO_PASS_FILE:-}" ]; then
-    rm -f "$SUDO_PASS_FILE"
-  fi
-  return 0
-}
-trap cleanup EXIT INT TERM
 
 if [ -n "$TGZ" ]; then
   command -v tar >/dev/null 2>&1 || fail 1 "目标主机缺少 tar 命令，无法解压安装包" 5
@@ -400,20 +406,36 @@ if [ "$(id -u)" -ne 0 ]; then
   as_root usermod -aG docker "$(id -un)" >/dev/null 2>&1 || true
 fi
 
-# 9. 验证。非 root 且尚未重新登录时，优先用免密 sudo 访问 daemon。
+# 9. 验证。非 root 且尚未重新登录时，通过 as_root 访问 daemon。
 sleep 2
-DOCKER_CMD=$DOCKER_BIN
-if ! "$DOCKER_BIN" info >/dev/null 2>&1 && [ -n "$SUDO" ]; then
-  DOCKER_CMD="$SUDO $DOCKER_BIN"
-fi
-if ! $DOCKER_CMD info >/dev/null 2>&1; then
+run_docker_check() {
+  if "$DOCKER_BIN" "$@" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "$SUDO_MODE" != "root" ]; then
+    as_root "$DOCKER_BIN" "$@" >/dev/null 2>&1
+    return $?
+  fi
+  return 1
+}
+docker_check_output() {
+  if "$DOCKER_BIN" "$@" 2>/dev/null; then
+    return 0
+  fi
+  if [ "$SUDO_MODE" != "root" ]; then
+    as_root "$DOCKER_BIN" "$@" 2>/dev/null
+    return $?
+  fi
+  return 1
+}
+if ! run_docker_check info; then
   collect_logs >&2 || true
   fail 8 "Docker 已安装但守护进程未就绪" 8
 fi
-step 7 success "Docker 守护进程运行正常: $($DOCKER_CMD --version 2>/dev/null | head -n 1)"
+step 7 success "Docker 守护进程运行正常: $(docker_check_output --version | head -n 1)"
 
-if $DOCKER_CMD compose version >/dev/null 2>&1; then
-  step 8 success "Docker Compose 可用: $($DOCKER_CMD compose version 2>/dev/null | head -n 1)"
+if run_docker_check compose version; then
+  step 8 success "Docker Compose 可用: $(docker_check_output compose version | head -n 1)"
 elif [ -x /usr/local/bin/docker-compose ]; then
   step 8 success "Docker Compose 可用: $(/usr/local/bin/docker-compose --version 2>/dev/null | head -n 1)"
 else

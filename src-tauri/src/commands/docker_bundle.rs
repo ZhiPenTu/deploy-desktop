@@ -333,10 +333,14 @@ pub(crate) fn bundle_cache_path_for_app(
 }
 
 fn migrate_legacy_bundles(target_dir: &Path) {
+    use std::sync::{Mutex, OnceLock};
+    static MIGRATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = MIGRATE_LOCK.get_or_init(|| Mutex::new(())).lock();
+
     let Ok(legacy_dir) = bundle_cache_dir() else {
         return;
     };
-    if legacy_dir == target_dir || !legacy_dir.is_dir() {
+    if legacy_dir == target_dir || target_dir.starts_with(&legacy_dir) || !legacy_dir.is_dir() {
         return;
     }
     let Ok(entries) = fs::read_dir(&legacy_dir) else {
@@ -344,7 +348,10 @@ fn migrate_legacy_bundles(target_dir: &Path) {
     };
     for entry in entries.flatten() {
         let source = entry.path();
-        if !source.is_file() {
+        let is_plain_file = fs::symlink_metadata(&source)
+            .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_plain_file {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
@@ -362,8 +369,12 @@ fn migrate_legacy_bundles(target_dir: &Path) {
             return;
         }
         if fs::rename(&source, &dest).is_err() {
-            if fs::copy(&source, &dest).is_ok() {
+            let staging = target_dir.join(format!(".migrating-{}-{}", name, std::process::id()));
+            let _ = fs::remove_file(&staging);
+            if fs::copy(&source, &staging).is_ok() && fs::rename(&staging, &dest).is_ok() {
                 let _ = fs::remove_file(&source);
+            } else {
+                let _ = fs::remove_file(&staging);
             }
         }
     }

@@ -70,15 +70,15 @@ test('监控页展示服务端口、集群健康与服务实例', async ({ page 
   await expect(health).toContainText('存在未运行或健康检查异常的服务');
 
   await expect(page.locator('.section-head')).toContainText('1 个运行中，共 2 个服务');
-  const cards = page.locator('.containers-grid .container-card');
-  await expect(cards).toHaveCount(2);
-  await expect(cards.first()).toContainText('HEALTHY');
-  await expect(cards.first()).toContainText('对外网页入口');
-  await expect(cards.first()).toContainText('demo/web:1.2.0');
-  await expect(cards.nth(1)).toContainText('EXITED');
-  await expect(cards.nth(1)).toContainText('未运行');
+  const rows = page.locator('.instance-table .el-table__row');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText('HEALTHY');
+  await expect(rows.first()).toContainText('对外网页入口');
+  await expect(rows.first()).toContainText('demo/web:1.2.0');
+  await expect(rows.nth(1)).toContainText('EXITED');
+  await expect(rows.nth(1)).toContainText('未运行');
 
-  await cards.first().getByRole('button', { name: '查看日志' }).click();
+  await rows.first().getByRole('button', { name: '查看日志' }).click();
   await expect(page.locator('.page-title')).toHaveText('容器日志诊断');
 
   expect(problems).toEqual([]);

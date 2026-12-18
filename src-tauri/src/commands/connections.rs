@@ -603,13 +603,17 @@ pub async fn setup_managed_host_access(
 pub(crate) fn saved_password_for_remote(
     app: &AppHandle,
     address: &str,
+    port: u16,
     username: &str,
 ) -> Option<String> {
     let dir = config_dir(app).ok()?;
     let store = load_store(&dir).ok()?;
     let mut secrets = read_secrets(&dir).ok()?;
     for host in &store.hosts {
-        if host.kind != HOST_KIND_SSH || host.address.trim() != address.trim() {
+        if host.kind != HOST_KIND_SSH
+            || host.address.trim() != address.trim()
+            || host.port != port
+        {
             continue;
         }
         if let Some(cred) = store

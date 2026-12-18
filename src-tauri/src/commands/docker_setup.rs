@@ -235,6 +235,8 @@ const LOCAL_DOCKER_MODE_UNKNOWN: u8 = 0;
 const LOCAL_DOCKER_MODE_DIRECT: u8 = 1;
 #[cfg(target_os = "linux")]
 const LOCAL_DOCKER_MODE_SUDO: u8 = 2;
+#[cfg(target_os = "linux")]
+const LOCAL_DOCKER_MODE_SUDO_PRESERVE_ENV: u8 = 3;
 
 #[cfg(target_os = "linux")]
 static LOCAL_DOCKER_SUDO_MODE: AtomicU8 = AtomicU8::new(LOCAL_DOCKER_MODE_UNKNOWN);
@@ -245,11 +247,10 @@ pub(crate) fn reset_local_docker_sudo_cache() {
 }
 
 #[cfg(target_os = "linux")]
-fn should_use_local_docker_sudo(binary: &Path) -> bool {
-    match LOCAL_DOCKER_SUDO_MODE.load(Ordering::SeqCst) {
-        LOCAL_DOCKER_MODE_DIRECT => return false,
-        LOCAL_DOCKER_MODE_SUDO => return true,
-        _ => {}
+fn local_docker_sudo_mode(binary: &Path) -> u8 {
+    let cached = LOCAL_DOCKER_SUDO_MODE.load(Ordering::SeqCst);
+    if cached != LOCAL_DOCKER_MODE_UNKNOWN {
+        return cached;
     }
 
     let mut direct = Command::new(binary);
@@ -257,21 +258,51 @@ fn should_use_local_docker_sudo(binary: &Path) -> bool {
     if let Ok(output) = run_docker_check(direct, Duration::from_secs(5)) {
         if output.status.success() {
             LOCAL_DOCKER_SUDO_MODE.store(LOCAL_DOCKER_MODE_DIRECT, Ordering::SeqCst);
-            return false;
+            return LOCAL_DOCKER_MODE_DIRECT;
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         if docker_socket_permission_denied(&stderr) {
+            let mut preserve_probe = Command::new("sudo");
+            preserve_probe
+                .args(["-n", "--preserve-env=DOCKER_CONFIG,DOCKER_HOST,DOCKER_CONTEXT"])
+                .arg(binary)
+                .arg("info");
+            if let Ok(out) = run_docker_check(preserve_probe, Duration::from_secs(5)) {
+                if out.status.success() {
+                    LOCAL_DOCKER_SUDO_MODE
+                        .store(LOCAL_DOCKER_MODE_SUDO_PRESERVE_ENV, Ordering::SeqCst);
+                    return LOCAL_DOCKER_MODE_SUDO_PRESERVE_ENV;
+                }
+            }
             let mut sudo_probe = Command::new("sudo");
             sudo_probe.args(["-n"]).arg(binary).arg("info");
             if let Ok(sudo_out) = run_docker_check(sudo_probe, Duration::from_secs(5)) {
                 if sudo_out.status.success() {
                     LOCAL_DOCKER_SUDO_MODE.store(LOCAL_DOCKER_MODE_SUDO, Ordering::SeqCst);
-                    return true;
+                    return LOCAL_DOCKER_MODE_SUDO;
                 }
             }
         }
     }
-    false
+    LOCAL_DOCKER_MODE_DIRECT
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_docker_command(binary: &Path, probe_binary: &Path) -> Command {
+    match local_docker_sudo_mode(probe_binary) {
+        LOCAL_DOCKER_MODE_SUDO_PRESERVE_ENV => {
+            let mut cmd = Command::new("sudo");
+            cmd.args(["-n", "--preserve-env=DOCKER_CONFIG,DOCKER_HOST,DOCKER_CONTEXT"])
+                .arg(binary);
+            cmd
+        }
+        LOCAL_DOCKER_MODE_SUDO => {
+            let mut cmd = Command::new("sudo");
+            cmd.arg("-n").arg(binary);
+            cmd
+        }
+        _ => Command::new(binary),
+    }
 }
 
 pub(crate) fn docker_command() -> Command {
@@ -283,13 +314,7 @@ pub(crate) fn docker_command() -> Command {
         })
     });
     #[cfg(target_os = "linux")]
-    let mut command = if should_use_local_docker_sudo(&binary) {
-        let mut cmd = Command::new("sudo");
-        cmd.arg("-n").arg(&binary);
-        cmd
-    } else {
-        Command::new(&binary)
-    };
+    let mut command = build_linux_docker_command(&binary, &binary);
     #[cfg(not(target_os = "linux"))]
     let mut command = Command::new(binary);
     process::hide_console(&mut command);
@@ -336,13 +361,7 @@ pub(crate) fn docker_compose_command() -> Command {
     #[cfg(target_os = "linux")]
     let mut command = {
         let docker_bin = find_docker_binary().unwrap_or_else(|| PathBuf::from("docker"));
-        if should_use_local_docker_sudo(&docker_bin) {
-            let mut cmd = Command::new("sudo");
-            cmd.arg("-n").arg(&binary);
-            cmd
-        } else {
-            Command::new(&binary)
-        }
+        build_linux_docker_command(&binary, &docker_bin)
     };
     #[cfg(not(target_os = "linux"))]
     let mut command = Command::new(binary);
@@ -373,17 +392,19 @@ fn validate_linux_username(user: &str) -> Result<&str, String> {
 
 #[cfg(any(target_os = "linux", test))]
 fn validate_sudoers_binary_path(path: &Path) -> Result<String, String> {
-    if !path.is_absolute() {
-        return Err("Docker 可执行文件路径不是绝对路径，无法自动配置权限。".to_string());
-    }
     let text = path
         .to_str()
         .ok_or_else(|| "Docker 可执行文件路径无法识别，无法自动配置权限。".to_string())?;
-    if text.is_empty()
-        || text.chars().any(|c| {
-            c.is_whitespace() || matches!(c, ',' | ':' | '=' | '\\' | '"' | '\'' | ';' | '\n' | '\r')
-        })
-    {
+    if !text.starts_with('/') {
+        return Err("Docker 可执行文件路径不是绝对路径，无法自动配置权限。".to_string());
+    }
+    if text.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ':' | '=' | '\\' | '"' | '\'' | ';' | '\n' | '\r' | '*' | '?' | '[' | ']' | '!' | '#'
+            )
+    }) {
         return Err("Docker 可执行文件路径包含特殊字符，无法自动配置权限。".to_string());
     }
     Ok(text.to_string())
@@ -418,21 +439,31 @@ fn fix_local_docker_permission_blocking(
 }
 
 #[cfg(target_os = "linux")]
+fn is_root_owned_safe_binary(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&canonical) else {
+        return false;
+    };
+    meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o022) == 0
+}
+
+#[cfg(target_os = "linux")]
 fn current_linux_username() -> Result<String, String> {
+    if let Ok(output) = Command::new("id").arg("-un").output() {
+        if output.status.success() {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !name.is_empty() {
+                return Ok(name);
+            }
+        }
+    }
     if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")) {
         let trimmed = user.trim();
         if !trimmed.is_empty() {
             return Ok(trimmed.to_string());
-        }
-    }
-    let output = Command::new("id")
-        .arg("-un")
-        .output()
-        .map_err(|_| "无法获取当前系统用户名，请检查登录环境后重试。".to_string())?;
-    if output.status.success() {
-        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !name.is_empty() {
-            return Ok(name);
         }
     }
     Err("无法获取当前系统用户名，请检查登录环境后重试。".to_string())
@@ -448,8 +479,13 @@ fn fix_local_docker_permission_blocking(
         .ok_or_else(|| "未检测到本机 Docker，请先安装 Docker 后再调整权限。".to_string())?;
     let compose_bin = compose_binary_candidates()
         .into_iter()
-        .find(|path| path.is_file());
-    let sudoers_rule = build_docker_sudoers_rule(&safe_user, &docker_bin, compose_bin.as_deref())?;
+        .find(|path| path.is_file() && is_root_owned_safe_binary(path));
+    // 仅当 docker 二进制属主为 root 且不可被普通用户写时，才写入最小 NOPASSWD 规则。
+    let sudoers_rule = if is_root_owned_safe_binary(&docker_bin) {
+        build_docker_sudoers_rule(&safe_user, &docker_bin, compose_bin.as_deref())?
+    } else {
+        String::new()
+    };
 
     let nopasswd = Command::new("sudo")
         .args(["-n", "true"])
@@ -467,13 +503,15 @@ fn fix_local_docker_permission_blocking(
 
     // 静态脚本：加入 docker 组，并在 visudo 校验通过时写入仅限 docker 二进制的最小免密规则。
     const FIX_SCRIPT: &str = r#"set -e
+PATH="/usr/sbin:/sbin:/usr/local/sbin:$PATH"
+export PATH
 USER_NAME="$1"
 RULE_CONTENT="$2"
 if command -v groupadd >/dev/null 2>&1; then
   groupadd -f docker >/dev/null 2>&1 || true
 fi
 usermod -aG docker "$USER_NAME"
-if [ -d /etc/sudoers.d ] && command -v visudo >/dev/null 2>&1; then
+if [ -n "$RULE_CONTENT" ] && [ -d /etc/sudoers.d ] && command -v visudo >/dev/null 2>&1; then
   TMP_FILE="$(mktemp /tmp/deploy-desktop-sudoers.XXXXXX)"
   trap 'rm -f "$TMP_FILE"' EXIT
   printf '%s' "$RULE_CONTENT" > "$TMP_FILE"
@@ -527,9 +565,9 @@ fi
     }
 
     reset_local_docker_sudo_cache();
-    let ready_now = docker_command()
-        .arg("info")
-        .output()
+    let mut verify_cmd = docker_command();
+    verify_cmd.arg("info");
+    let ready_now = run_docker_check(verify_cmd, Duration::from_secs(5))
         .map(|out| out.status.success())
         .unwrap_or(false);
 
@@ -981,5 +1019,6 @@ mod tests {
         assert!(build_docker_sudoers_rule("bad user", Path::new("/usr/bin/docker"), None).is_err());
         assert!(build_docker_sudoers_rule("tietong", Path::new("docker"), None).is_err());
         assert!(build_docker_sudoers_rule("tietong", Path::new("/usr/bin/doc,ker"), None).is_err());
+        assert!(build_docker_sudoers_rule("tietong", Path::new("/usr/bin/docker*"), None).is_err());
     }
 }

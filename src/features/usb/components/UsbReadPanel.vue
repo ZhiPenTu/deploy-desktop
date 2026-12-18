@@ -114,7 +114,7 @@
       v-model:visible="readDialogVisible"
       :title="busy ? '正在处理介质文件' : '执行结果'"
       :running="busy"
-      :percent="progress?.percent ?? (busy ? 0 : 100)"
+      :percent="progress?.percent ?? (busy || readDialogStatus === 'exception' ? 0 : 100)"
       :status="readDialogStatus"
       :stage-text="readStageText"
       :summary="busy ? '' : verifiedMessage"

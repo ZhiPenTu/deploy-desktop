@@ -65,7 +65,7 @@ test('离线包列表可上传到目标主机并导入，成功后删除目标�
 
   await uploadButton.click();
 
-  const dialog = page.getByRole('dialog');
+  const dialog = page.getByRole('dialog', { name: '上传并导入' });
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText('web-1.2.0.tar');
   await expect(dialog).toContainText('api-1.2.0.tar');
@@ -79,8 +79,9 @@ test('离线包列表可上传到目标主机并导入，成功后删除目标�
   await dialog.getByRole('button', { name: '上传并导入' }).click();
 
   await expect(dialog).toBeHidden();
-  await expect(page.locator('.result-card')).toContainText('已导入 2 个离线包并删除目标机 tar');
-  await expect(page.locator('.result-card')).toContainText('已删除目标机镜像包');
+  const resultDialog = page.locator('.el-dialog').filter({ hasText: '已导入 2 个离线包并删除目标机 tar' });
+  await expect(resultDialog).toBeVisible();
+  await expect(resultDialog).toContainText('已删除目标机镜像包');
 
   const calls = await page.evaluate(() => window.__deployTestCalls);
   const upload = calls.find((call) => call.command === 'upload_remote_image_bundle');
@@ -128,7 +129,7 @@ test('上传并导入弹窗可切换目标主机', async ({ page }) => {
   await panel.locator('.el-table__row').first().locator('.el-checkbox').click();
   await panel.getByRole('button', { name: '上传并导入' }).click();
 
-  const dialog = page.getByRole('dialog');
+  const dialog = page.getByRole('dialog', { name: '上传并导入' });
   const hostSelect = dialog.locator('.el-form-item', { hasText: '目标主机' }).locator('.el-select');
   await expect(hostSelect).toContainText('测试服务器 · 192.0.2.10');
   await hostSelect.click();

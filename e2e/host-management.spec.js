@@ -44,6 +44,7 @@ test('免密配置失败时可复制公钥', async ({ page }) => {
   await openHosts(page);
 
   await page.locator('.host-card').getByRole('button', { name: '配置免密' }).click();
+  await page.locator('.el-message-box').getByRole('button', { name: '继续配置' }).click();
   const dialog = page.locator('.el-dialog').filter({ hasText: '免密配置未完成' });
   await expect(dialog).toContainText('ssh-ed25519');
   await expect(dialog.getByRole('button', { name: '复制公钥' })).toBeVisible();

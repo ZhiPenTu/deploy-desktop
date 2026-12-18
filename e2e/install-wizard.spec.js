@@ -718,7 +718,7 @@ test('Compose 项目切换需要显式确认并说明数据卷影响', async ({ 
     animations: 'disabled'
   });
   await dialog.getByRole('button', { name: '确认切换并部署' }).click();
-  await expect(step.locator('.execution-result')).toContainText('完整版本部署完成');
+  await expect(page.locator('.el-dialog').filter({ hasText: '完整版本部署完成' })).toBeVisible();
   expect(await page.evaluate(() => window.__switchDeployArgs?.allowProjectSwitch)).toBe(true);
   expect(problems).toEqual([]);
 });
@@ -1167,9 +1167,10 @@ test('新版本失败并恢复上一版本时显示恢复结果与事务快照',
   await expect(page.getByRole('dialog', { name: '确认完整版本部署' })).toContainText('demo-data');
   await page.getByRole('dialog', { name: '确认完整版本部署' })
     .getByRole('button', { name: '开始部署' }).click();
-  await expect(step.locator('.execution-result')).toContainText('新版本部署失败，已恢复上一版本');
-  await expect(step.locator('.execution-result')).toContainText('v1.3.0');
-  await expect(step.getByText('事务快照：', { exact: false })).toContainText('txn-recovered');
+  const resultDialog = page.locator('.el-dialog').filter({ hasText: '新版本部署失败，已恢复上一版本' });
+  await expect(resultDialog).toBeVisible();
+  await expect(resultDialog).toContainText('v1.3.0');
+  await expect(resultDialog.getByText('事务快照：', { exact: false })).toContainText('txn-recovered');
   await expect(page.getByRole('dialog', { name: '确认完整版本部署' })).toBeHidden();
   await page.locator('main.content-panel').evaluate((element) => element.scrollTo(0, 0));
   await page.screenshot({ path: testInfo.outputPath('recovered-version.png'), fullPage: true, animations: 'disabled' });
@@ -1232,9 +1233,9 @@ test('旧版本无法启动时说明数据已恢复但服务未启动', async ({
   await step.getByRole('button', { name: '开始完整版本部署' }).click();
   await page.getByRole('dialog', { name: '确认完整版本部署' })
     .getByRole('button', { name: '开始部署' }).click();
-  await expect(step.locator('.execution-result')).toContainText(
-    '已恢复部署文件与数据库数据，但未能自动启动上一版本'
-  );
+  await expect(
+    page.locator('.el-dialog').filter({ hasText: '已恢复部署文件与数据库数据，但未能自动启动上一版本' })
+  ).toBeVisible();
 });
 
 for (const scenario of [
@@ -1294,16 +1295,18 @@ for (const scenario of [
     const step = page.locator('.step-card').filter({ has: page.getByRole('heading', { name: '部署完整版本' }) });
     await step.getByRole('button', { name: '开始完整版本部署' }).click();
     await page.getByRole('dialog', { name: '确认完整版本部署' }).getByRole('button', { name: '开始部署' }).click();
-    await expect(step.locator('.execution-result')).toContainText(scenario.title);
+    const resultDialog = page.locator('.el-dialog').filter({ hasText: scenario.title });
+    await expect(resultDialog).toBeVisible();
     if (scenario.success) {
-      await expect(step.getByRole('button', { name: '查看集群监控' })).toBeVisible();
+      await expect(resultDialog.getByRole('button', { name: '查看集群监控' })).toBeVisible();
+      await resultDialog.getByRole('button', { name: '关闭' }).click();
       await expect(step.getByRole('button', { name: '开始完整版本部署' })).toBeDisabled();
     } else if (scenario.recoveryFailed) {
-      await expect(step).toContainText('请联系工程师完成人工恢复');
-      await expect(step.getByRole('button', { name: '恢复上一版本' })).toHaveCount(0);
+      await expect(resultDialog).toContainText('请联系工程师完成人工恢复');
+      await expect(resultDialog.getByRole('button', { name: '恢复上一版本' })).toHaveCount(0);
     } else {
-      await expect(step.locator('.execution-result')).toContainText('修改目标前停止');
-      await expect(step.getByRole('button', { name: '恢复上一版本' }).first()).toBeVisible();
+      await expect(resultDialog).toContainText('修改目标前停止');
+      await expect(resultDialog.getByRole('button', { name: '恢复上一版本' }).first()).toBeVisible();
     }
   });
 }
@@ -1339,7 +1342,7 @@ test('从制品中心选定的原包在部署向导解压步骤才解压并校�
   });
 
   await page.goto('/');
-  await page.locator('.nav-menu .nav-item', { hasText: '制品中心' }).click();
+  await page.locator('.nav-menu .nav-item', { hasText: '制品与离线包' }).click();
   await page.locator('.source-card').getByRole('button', { name: '查看制品' }).click();
   await page.locator('.versions-card').getByRole('button', { name: '详情', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: '部署', exact: true }).click();

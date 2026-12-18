@@ -491,7 +491,7 @@
       v-model:visible="imageDialogVisible"
       :title="importingImages ? '正在准备镜像' : '镜像处理结果'"
       :running="importingImages"
-      :percent="imageProgress?.percent ?? (importingImages ? 0 : 100)"
+      :percent="imageProgress?.percent ?? (importingImages || reviewError ? 0 : 100)"
       :status="importingImages ? '' : reviewError ? 'exception' : 'success'"
       :stage-text="imageDialogStage"
       :summary="importingImages ? '' : imageResult || reviewError"

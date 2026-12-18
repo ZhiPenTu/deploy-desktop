@@ -12,7 +12,7 @@ BINARY_PATH="${BINARY_PATH:-$REPO_ROOT/src-tauri/target/release/deploy-desktop}"
 OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/src-tauri/target/release/bundle/portable}"
 ICON_PATH="${ICON_PATH:-$REPO_ROOT/src-tauri/icons/128x128.png}"
 QUICK_SHARUN_URL="${QUICK_SHARUN_URL:-https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/main/useful-tools/quick-sharun.sh}"
-QUICK_SHARUN_CACHE="${QUICK_SHARUN_CACHE:-/tmp/quick-sharun.sh}"
+QUICK_SHARUN_SHA256="${QUICK_SHARUN_SHA256:-}"
 
 if [ "$(uname -s)" != "Linux" ]; then
   echo "Error: build-linux-portable.sh must run on Linux." >&2
@@ -30,7 +30,7 @@ if [ ! -f "$ICON_PATH" ]; then
   exit 1
 fi
 
-VERSION="${VERSION:-$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync('$REPO_ROOT/src-tauri/tauri.conf.json','utf8')).version);")}"
+VERSION="${VERSION:-$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync(process.argv[1],'utf8')).version);" "$REPO_ROOT/src-tauri/tauri.conf.json")}"
 UNAME_ARCH="$(uname -m)"
 case "$UNAME_ARCH" in
   x86_64)  DEB_ARCH="amd64" ;;
@@ -40,6 +40,7 @@ esac
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/deploy-desktop-portable.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
+QUICK_SHARUN_CACHE="${QUICK_SHARUN_CACHE:-$WORK_DIR/quick-sharun.sh}"
 
 APPDIR="$WORK_DIR/AppDir"
 DESKTOP_FILE="$WORK_DIR/deploy-desktop.desktop"
@@ -65,6 +66,9 @@ if [ ! -f "$QUICK_SHARUN_CACHE" ]; then
   echo "Downloading quick-sharun.sh..."
   curl -fsSL "$QUICK_SHARUN_URL" -o "$QUICK_SHARUN_CACHE"
   chmod +x "$QUICK_SHARUN_CACHE"
+fi
+if [ -n "$QUICK_SHARUN_SHA256" ]; then
+  echo "$QUICK_SHARUN_SHA256  $QUICK_SHARUN_CACHE" | sha256sum -c -
 fi
 
 echo "Bundling self-contained runtime with sharun (version=$VERSION arch=$DEB_ARCH)..."
