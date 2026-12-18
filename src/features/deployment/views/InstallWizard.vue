@@ -35,7 +35,9 @@
     <EnvironmentStep
       v-if="activeStep === 1"
       :target-label="targetLabel"
+      :is-remote="isRemote"
       :checking-env="checkingEnv"
+      :fixing-docker-permission="fixingDockerPermission"
       :busy="busy"
       :env-error="envError"
       :env-data="envData"
@@ -49,6 +51,7 @@
       :bundle-options-error="bundleOptionsError"
       :environment-ready="environmentReady"
       @recheck="checkEnvironment"
+      @fix-docker-permission="fixDockerPermission"
       @auto-install="autoInstallDocker"
       @update:bundle-arch="selectBundleArch"
       @go-packages="emit('go-packages')"
@@ -154,6 +157,7 @@
           :preflighting="preflighting"
           :preflight-passed="preflightPassed"
           :preflight-message="preflightMessage"
+          v-model:backup-database="backupDatabase"
           :project-change="projectChange"
           :executing="executing"
           :recovering-transaction="recoveringTransaction"
@@ -235,6 +239,7 @@ const {
   envData,
   envError,
   checkingEnv,
+  fixingDockerPermission,
   autoInstalling,
   autoInstallMessage,
   autoInstallPercent,
@@ -274,6 +279,7 @@ const {
   preflighting,
   preflightPassed,
   preflightMessage,
+  backupDatabase,
   projectChange,
   phase,
   operationError,
@@ -288,6 +294,7 @@ const {
   testConnection,
   setupAccess,
   checkEnvironment,
+  fixDockerPermission,
   autoInstallDocker,
   selectBundleArch,
   nextStep,

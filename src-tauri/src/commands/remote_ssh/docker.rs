@@ -9,12 +9,31 @@ pub(crate) fn install_remote_docker_engine_blocking(
     key_path: Option<String>,
     bundle_dir: String,
 ) -> Result<DockerInstallResult, String> {
+    install_remote_docker_engine_with_sudo_blocking(host, port, user, key_path, bundle_dir, None)
+}
+
+pub(crate) fn install_remote_docker_engine_with_sudo_blocking(
+    host: String,
+    port: u16,
+    user: String,
+    key_path: Option<String>,
+    bundle_dir: String,
+    sudo_password: Option<String>,
+) -> Result<DockerInstallResult, String> {
     let key = resolve_existing_key(key_path, &host)?;
     let engine_dir = format!("{}/docker-engine", bundle_dir.trim_end_matches('/'));
     let mut steps = Vec::new();
 
+    let sudo_prefix = match sudo_password.filter(|value| !value.is_empty()) {
+        Some(pwd) => format!(
+            "SUDO_PASS_FILE=$(mktemp /tmp/.deploy-sudo-XXXXXX)\nchmod 600 \"$SUDO_PASS_FILE\"\nprintf '%s\\n' {} > \"$SUDO_PASS_FILE\"\nexport SUDO_PASS_FILE\n",
+            shell_quote(&pwd)
+        ),
+        None => String::new(),
+    };
     let full_script = format!(
-        "ENGINE_DIR={}\nexport ENGINE_DIR\n{}",
+        "{}ENGINE_DIR={}\nexport ENGINE_DIR\n{}",
+        sudo_prefix,
         shell_quote(&engine_dir),
         crate::commands::docker_bundle::install_script()
     );

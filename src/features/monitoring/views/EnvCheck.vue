@@ -105,7 +105,32 @@
         </div>
       </div>
 
-      <div v-if="!env.docker_running || !env.compose_installed" class="install-prompt">
+      <div
+        v-if="!isRemote && env.docker_installed && !env.docker_running && env.docker_permission_denied"
+        class="install-prompt"
+      >
+        <el-alert
+          title="当前账户无权访问本机 Docker"
+          description="已检测到本机 Docker，点击「一键修复 Docker 权限」并输入当前系统账户密码即可自动授权。"
+          type="warning"
+          show-icon
+          :closable="false"
+        />
+        <div class="install-action">
+          <el-button
+            type="primary"
+            :loading="fixingDockerPermission"
+            @click="handleFixDockerPermission"
+          >
+            一键修复 Docker 权限
+          </el-button>
+        </div>
+      </div>
+
+      <div
+        v-else-if="!env.docker_running || !env.compose_installed"
+        class="install-prompt"
+      >
         <el-alert
           title="Docker 或 Compose 未就绪"
           description="选择离线包版本后点「一键安装」；已下载的版本断网也能安装，未下载的版本会先联网下载。"
@@ -137,7 +162,7 @@
             一键安装 Docker 与 Compose
           </el-button>
           <el-button link type="primary" @click="$emit('go-packages')">
-            打开 Docker 环境离线包
+            打开系统环境与离线包
           </el-button>
         </div>
         <div v-if="autoInstalling || autoInstallMessage" class="install-progress">
@@ -179,10 +204,11 @@ import {
   Refresh,
   WarningFilled
 } from '@element-plus/icons-vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   checkLocalEnv,
   checkRemoteEnv,
+  fixLocalDockerPermission,
   installDockerEngineAuto
 } from '../../../api/tauri.js';
 import { credentialById } from '../../connections/state.js';
@@ -205,6 +231,7 @@ defineEmits(['go-hosts', 'go-packages']);
 
 const isRemote = computed(() => props.host?.kind !== 'local');
 const loading = ref(false);
+const fixingDockerPermission = ref(false);
 const autoInstalling = ref(false);
 const autoInstallMessage = ref('');
 const autoInstallPercent = ref(0);
@@ -265,35 +292,105 @@ const fetchEnv = async () => {
   }
 };
 
+const handleFixDockerPermission = async () => {
+  if (fixingDockerPermission.value || isRemote.value) return;
+  fixingDockerPermission.value = true;
+  try {
+    let response;
+    try {
+      response = await fixLocalDockerPermission(null);
+    } catch (firstError) {
+      const msg = String(firstError?.message || firstError || '');
+      if (!/登录密码|管理员权限/i.test(msg)) {
+        throw firstError;
+      }
+      let password = '';
+      try {
+        const promptRes = await ElMessageBox.prompt(
+          '需要管理员权限才能为当前账户开通本机 Docker 访问权限。请输入当前系统账户的登录密码：',
+          '授权本机 Docker 权限',
+          {
+            inputType: 'password',
+            inputPlaceholder: '请输入当前账户登录密码',
+            confirmButtonText: '确认授权',
+            cancelButtonText: '取消'
+          }
+        );
+        password = promptRes?.value || '';
+      } catch {
+        return;
+      }
+      if (!password) return;
+      response = await fixLocalDockerPermission(password);
+    }
+    if (response?.message) {
+      ElMessage.success(response.message);
+    }
+    await fetchEnv();
+  } catch (e) {
+    ElMessage.error(String(e?.message || e || '修复本机 Docker 权限失败，请重试。'));
+  } finally {
+    fixingDockerPermission.value = false;
+  }
+};
+
 const handleAutoInstall = async () => {
   autoInstalling.value = true;
   autoInstallSteps.value = [];
   autoInstallMessage.value = '正在检测目标主机架构';
   autoInstallPercent.value = 0;
   try {
-    const response = await installDockerEngineAuto(
-      isRemote.value
-        ? {
-            host: props.host.address,
-            port: props.host.port || 22,
-            user: credential.value?.username || props.connection.remoteUser || 'root',
-            keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null,
-            arch: bundleArch.value || null,
-            engineVersion: bundleOptions.version.value || null
+    const remoteUser = credential.value?.username || props.connection.remoteUser || 'root';
+    const runInstall = async (sudoPassword = null) =>
+      await installDockerEngineAuto(
+        isRemote.value
+          ? {
+              host: props.host.address,
+              port: props.host.port || 22,
+              user: remoteUser,
+              keyPath: credential.value?.privateKeyPath || props.connection.remoteKey || null,
+              arch: bundleArch.value || null,
+              engineVersion: bundleOptions.version.value || null,
+              sudoPassword
+            }
+          : {
+              arch: bundleArch.value || null,
+              engineVersion: bundleOptions.version.value || null
+            },
+        (event) => {
+          autoInstallMessage.value = event?.message || '';
+          const total = Number(event?.total) || 0;
+          const downloaded = Number(event?.downloaded) || 0;
+          if (total > 0) {
+            autoInstallPercent.value = Math.min(99, Math.round((downloaded / total) * 100));
           }
-        : {
-            arch: bundleArch.value || null,
-            engineVersion: bundleOptions.version.value || null
-          },
-      (event) => {
-        autoInstallMessage.value = event?.message || '';
-        const total = Number(event?.total) || 0;
-        const downloaded = Number(event?.downloaded) || 0;
-        if (total > 0) {
-          autoInstallPercent.value = Math.min(99, Math.round((downloaded / total) * 100));
         }
+      );
+
+    let response = await runInstall(null);
+    const firstFailed = (response?.steps || []).find((step) => step.status === 'failed');
+    const firstErr = firstFailed?.message || response?.errorMessage || '';
+    if (!response?.success && isRemote.value && /sudo|root 权限/i.test(firstErr)) {
+      try {
+        const { value } = await ElMessageBox.prompt(
+          `目标主机当前用户（${remoteUser}）需要 sudo 密码才能安装 Docker。请输入该用户的登录密码继续安装：`,
+          '输入 sudo 密码',
+          {
+            inputType: 'password',
+            inputPlaceholder: '请输入 sudo 密码',
+            confirmButtonText: '继续安装',
+            cancelButtonText: '取消'
+          }
+        );
+        if (value) {
+          autoInstallSteps.value = [];
+          autoInstallMessage.value = '正在使用 sudo 权限安装 Docker 与 Compose';
+          response = await runInstall(value);
+        }
+      } catch {
+        // 用户取消输入密码
       }
-    );
+    }
     autoInstallSteps.value = response?.steps || [];
     if (!response?.success) {
       const failed = (response?.steps || []).find((step) => step.status === 'failed');

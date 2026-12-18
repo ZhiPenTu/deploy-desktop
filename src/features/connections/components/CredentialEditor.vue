@@ -76,9 +76,9 @@ const visible = computed({
 const editing = computed(() => Boolean(props.credential?.id));
 
 watch(
-  () => [props.modelValue, props.credential],
-  ([open]) => {
-    if (open) {
+  () => props.modelValue,
+  (open, prevOpen) => {
+    if (open && !prevOpen) {
       resetForm();
     }
   },

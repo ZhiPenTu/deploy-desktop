@@ -110,7 +110,7 @@
           <div v-else class="empty-state">
             <span class="icon-tile neutral"><el-icon><Box /></el-icon></span>
             <span class="empty-title">还没有配置云效制品源</span>
-            <span class="empty-hint">填写云效组织 ID、流水线 ID 并选择访问令牌后，即可在制品中心拉取离线交付包。</span>
+            <span class="empty-hint">填写云效组织 ID、流水线 ID 并选择访问令牌后，即可在制品与离线包拉取离线交付包。</span>
           </div>
 
           <div class="card-actions">
@@ -122,7 +122,7 @@
               <el-icon><Refresh /></el-icon>
               <span>刷新</span>
             </el-button>
-            <el-button @click="$emit('go-artifacts')">前往制品中心</el-button>
+            <el-button @click="$emit('go-artifacts')">前往制品与离线包</el-button>
           </div>
         </div>
       </el-tab-pane>
@@ -133,7 +133,7 @@
         <div class="card-surface settings-card">
           <div class="card-title-bar">
             <h3>离线文件目录</h3>
-            <span class="hint">离线镜像包与 Docker 环境离线包统一放在同一目录下</span>
+            <span class="hint">离线镜像包、Docker 环境离线包与制品交付包统一放在同一目录下</span>
           </div>
           <el-form label-width="130px">
             <el-form-item label="离线镜像包目录">
@@ -151,6 +151,11 @@
             <el-form-item label="Docker 环境离线包">
               <div class="field-hint" style="margin-top: 0">
                 <code>{{ dockerBundleDir || '随离线镜像包目录自动同步' }}</code>
+              </div>
+            </el-form-item>
+            <el-form-item label="制品交付包">
+              <div class="field-hint" style="margin-top: 0">
+                <code>{{ artifactDir || '随离线镜像包目录自动同步' }}</code>
               </div>
             </el-form-item>
           </el-form>
@@ -204,7 +209,7 @@
             <span class="info-value">{{ project?.lastVersion || '未绑定' }}</span>
           </div>
           <p class="field-hint">
-            项目在左侧「项目管理」中维护，交付包在制品中心选择；在部署向导中选择项目后，监控、日志与数据库都会使用该项目的主机与目录。
+            项目在左侧「项目管理」中维护，交付包在制品与离线包选择；在部署向导中选择项目后，监控、日志与数据库都会使用该项目的主机与目录。
           </p>
         </div>
 
@@ -279,6 +284,7 @@ const editingToken = ref(null);
 const offlineDir = ref('');
 const defaultOfflineDir = ref('');
 const dockerBundleDir = ref('');
+const artifactDir = ref('');
 const savingOfflineDir = ref(false);
 
 const isRemote = computed(() => props.connection.mode === 'remote');
@@ -362,6 +368,7 @@ async function loadImageSettings() {
     offlineDir.value = settings.offlineDir || '';
     defaultOfflineDir.value = settings.defaultDir || '';
     dockerBundleDir.value = settings.dockerBundleDir || '';
+    artifactDir.value = settings.artifactDir || '';
   } catch (error) {
     ElMessage.error(errorText(error));
   }
@@ -402,6 +409,7 @@ async function saveOfflineDir() {
     offlineDir.value = settings.offlineDir || dir;
     defaultOfflineDir.value = settings.defaultDir || defaultOfflineDir.value;
     dockerBundleDir.value = settings.dockerBundleDir || '';
+    artifactDir.value = settings.artifactDir || '';
     ElMessage.success('离线文件目录已保存');
   } catch (error) {
     ElMessage.error(errorText(error));

@@ -7,30 +7,53 @@
       </div>
 
       <div class="header-actions">
-        <el-button @click="$emit('go-projects')">
-          <el-icon><ArrowLeft /></el-icon>
-          <span>返回项目</span>
-        </el-button>
         <div class="host-switch">
           <span class="host-switch-label">监控目标</span>
           <span class="host-name">{{ targetLabel }}</span>
         </div>
-        <span class="action-divider" aria-hidden="true"></span>
-        <el-button type="primary" :loading="operating" @click="handleStackAction('up')">
-          <el-icon><VideoPlay /></el-icon>
-          <span>启动全栈</span>
-        </el-button>
-        <el-button :loading="operating" @click="handleStackAction('restart')">
-          <el-icon><RefreshRight /></el-icon>
-          <span>重启全栈</span>
-        </el-button>
-        <el-button type="danger" plain :loading="operating" @click="handleStackAction('stop')">
-          <el-icon><VideoPause /></el-icon>
-          <span>停止全栈</span>
-        </el-button>
         <el-button :loading="loading" @click="fetchStatus">
           <el-icon><Refresh /></el-icon>
           <span>刷新状态</span>
+        </el-button>
+        <el-button @click="$emit('go-projects')">
+          <el-icon><ArrowLeft /></el-icon>
+          <span>返回项目</span>
+        </el-button>
+      </div>
+    </div>
+
+    <div class="card-surface stack-toolbar">
+      <div class="toolbar-group">
+        <span class="toolbar-label">服务控制</span>
+        <el-button type="primary" size="small" :loading="operating" @click="handleStackAction('up')">
+          <el-icon><VideoPlay /></el-icon>
+          <span>启动全栈</span>
+        </el-button>
+        <el-button size="small" :loading="operating" @click="handleStackAction('restart')">
+          <el-icon><RefreshRight /></el-icon>
+          <span>重启全栈</span>
+        </el-button>
+        <el-button type="warning" plain size="small" :loading="operating" @click="handleStackAction('stop')">
+          <el-icon><VideoPause /></el-icon>
+          <span>停止全栈</span>
+        </el-button>
+      </div>
+
+      <span class="toolbar-divider" aria-hidden="true"></span>
+
+      <div class="toolbar-group">
+        <span class="toolbar-label">资源清理</span>
+        <el-button type="danger" plain size="small" :loading="operating" @click="handleStackAction('remove_containers')">
+          <el-icon><Delete /></el-icon>
+          <span>删除容器</span>
+        </el-button>
+        <el-button type="danger" plain size="small" :loading="operating" @click="handleStackAction('remove_volumes')">
+          <el-icon><Delete /></el-icon>
+          <span>删除卷</span>
+        </el-button>
+        <el-button type="danger" plain size="small" :loading="operating" @click="handleStackAction('remove_networks')">
+          <el-icon><Delete /></el-icon>
+          <span>删除网络</span>
         </el-button>
       </div>
     </div>
@@ -57,6 +80,7 @@ import { ref, computed, onMounted, onScopeDispose } from 'vue';
 import { createRequestScope } from '../../../shared/async/requestScope.js';
 import {
   ArrowLeft,
+  Delete,
   Refresh,
   RefreshRight,
   VideoPause,
@@ -153,25 +177,52 @@ const fetchStatus = async () => {
   }
 };
 
-const stackActionConfirmText = (action) => {
+const stackActionMeta = (action) => {
   const projectName = projectState.project?.name || '当前项目';
   const target = isRemote.value ? `${targetLabel.value}` : '本机';
-  if (action === 'stop') {
-    return `将停止「${projectName}」在${target}的全部服务，停止期间业务不可用。\n\n部署目录：${deployDir.value || '未配置'}\n\n停止后可在此页面重新启动。`;
-  }
-  if (action === 'restart') {
-    return `将重启「${projectName}」在${target}的全部服务，重启期间业务会短暂中断。\n\n部署目录：${deployDir.value || '未配置'}`;
-  }
-  return '';
+  const dir = deployDir.value || '未配置';
+  const table = {
+    stop: {
+      title: '停止全栈',
+      confirmButtonText: '停止',
+      successText: '已停止全栈服务',
+      message: `将停止「${projectName}」在${target}的全部服务，停止期间业务不可用。\n\n部署目录：${dir}\n\n停止后可在此页面重新启动。`
+    },
+    restart: {
+      title: '重启全栈',
+      confirmButtonText: '重启',
+      successText: '已重启全栈服务',
+      message: `将重启「${projectName}」在${target}的全部服务，重启期间业务会短暂中断。\n\n部署目录：${dir}`
+    },
+    remove_containers: {
+      title: '删除容器',
+      confirmButtonText: '确认删除容器',
+      successText: '已删除项目容器',
+      message: `将停止并删除「${projectName}」在${target}的全部容器。\n\n部署目录：${dir}\n\n数据卷与网络会被保留，后续可点击「启动全栈」重新创建容器。`
+    },
+    remove_volumes: {
+      title: '删除卷',
+      confirmButtonText: '确认删除卷',
+      successText: '已删除项目数据卷',
+      message: `将删除「${projectName}」在${target}的全部 Docker 数据卷。\n\n部署目录：${dir}\n\n注意：数据库等持久化数据会被清空且不可恢复；如有容器正在使用数据卷，请先执行「删除容器」。`
+    },
+    remove_networks: {
+      title: '删除网络',
+      confirmButtonText: '确认删除网络',
+      successText: '已删除项目网络',
+      message: `将删除「${projectName}」在${target}的全部 Docker 网络。\n\n部署目录：${dir}\n\n如有容器仍连接到网络，请先执行「删除容器」。`
+    }
+  };
+  return table[action] || null;
 };
 
 const handleStackAction = async (action) => {
-  const confirmText = stackActionConfirmText(action);
-  if (confirmText) {
+  const meta = stackActionMeta(action);
+  if (meta) {
     try {
-      await ElMessageBox.confirm(confirmText, action === 'stop' ? '停止全栈' : '重启全栈', {
+      await ElMessageBox.confirm(meta.message, meta.title, {
         type: 'warning',
-        confirmButtonText: action === 'stop' ? '停止' : '重启',
+        confirmButtonText: meta.confirmButtonText,
         cancelButtonText: '取消'
       });
     } catch {
@@ -180,8 +231,9 @@ const handleStackAction = async (action) => {
   }
   operating.value = true;
   try {
+    let result;
     if (isRemote.value) {
-      const result = await remoteDockerComposeAction(
+      result = await remoteDockerComposeAction(
         props.connection.remoteHost,
         props.connection.remotePort,
         props.connection.remoteUser,
@@ -193,10 +245,17 @@ const handleStackAction = async (action) => {
         throw new Error(result.error || result.output || '远程操作失败');
       }
     } else {
-      const result = await dockerComposeAction(deployDir.value, action);
+      result = await dockerComposeAction(deployDir.value, action);
       if (!result.success) {
         throw new Error(result.error || result.output || '操作失败');
       }
+    }
+    if (meta?.successText) {
+      ElMessage.success(
+        (action === 'remove_volumes' || action === 'remove_networks') && result.output
+          ? result.output
+          : meta.successText
+      );
     }
     await fetchStatus();
   } catch (e) {
@@ -207,6 +266,8 @@ const handleStackAction = async (action) => {
 };
 
 const handleRestartService = async (serviceKey) => {
+  if (operating.value) return;
+  operating.value = true;
   try {
     if (isRemote.value) {
       const result = await remoteDockerComposeAction(
@@ -230,6 +291,8 @@ const handleRestartService = async (serviceKey) => {
     await fetchStatus();
   } catch (e) {
     ElMessage.error(errorText(e));
+  } finally {
+    operating.value = false;
   }
 };
 
@@ -274,10 +337,32 @@ onMounted(fetchStatus);
   color: var(--text-main);
 }
 
-.action-divider {
+.stack-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 12px 16px;
+  margin-bottom: 20px;
+}
+
+.toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.toolbar-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-right: 4px;
+}
+
+.toolbar-divider {
   width: 1px;
   height: 20px;
   background: var(--border-color);
-  margin: 0 4px;
 }
 </style>

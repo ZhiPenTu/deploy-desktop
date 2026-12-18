@@ -113,8 +113,21 @@ pub(crate) fn ensure_key_permissions(path: &str) -> Result<(), String> {
     if let Ok(meta) = fs::metadata(path) {
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
+            if meta.is_file() {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                if fs::set_permissions(path, perms).is_ok() {
+                    log::info!(
+                        target: "ssh",
+                        "已自动将私钥文件权限从 {:o} 收紧为 600: {}",
+                        mode,
+                        path
+                    );
+                    return Ok(());
+                }
+            }
             return Err(format!(
-                "私钥文件权限过宽: {path} (当前 {mode:o})，请先执行 chmod 600 {path}"
+                "私钥文件权限过宽（当前 {mode:o}），且无法自动调整，请确认当前用户对该文件有修改权限后重试：{path}"
             ));
         }
     }
@@ -391,5 +404,28 @@ mod tests {
         );
         assert!(message.contains("无权访问 Docker"));
         assert!(!message.contains("目标机未授权当前密钥"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_key_permissions_tightens_broad_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "deploy-desktop-key-perm-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_file = dir.join("id_test");
+        std::fs::write(&key_file, "dummy-key").unwrap();
+        let mut perms = std::fs::metadata(&key_file).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&key_file, perms).unwrap();
+
+        ensure_key_permissions(key_file.to_str().unwrap()).unwrap();
+
+        let after = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, 0o600);
     }
 }

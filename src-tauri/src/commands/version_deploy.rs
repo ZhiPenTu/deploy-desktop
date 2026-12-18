@@ -100,16 +100,19 @@ pub async fn deploy_local_version(
     dry_run: bool,
     allow_project_switch: Option<bool>,
     expected_previous_project: Option<String>,
+    backup_database: Option<bool>,
 ) -> Result<VersionDeployResult, String> {
     let allow_project_switch = allow_project_switch.unwrap_or(false);
+    let backup_database = backup_database.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
-        run_full_deploy(
+        run_full_deploy_with_options(
             Some(&window),
             &bundle_dir,
             &install_dir,
             dry_run,
             allow_project_switch,
             expected_previous_project.as_deref(),
+            backup_database,
         )
     })
     .await
@@ -128,8 +131,10 @@ pub async fn deploy_remote_version(
     dry_run: bool,
     allow_project_switch: Option<bool>,
     expected_previous_project: Option<String>,
+    backup_database: Option<bool>,
 ) -> Result<VersionDeployResult, String> {
     let allow_project_switch = allow_project_switch.unwrap_or(false);
+    let backup_database = backup_database.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
         super::remote_update::deploy_remote_full(
             &window,
@@ -142,6 +147,7 @@ pub async fn deploy_remote_version(
             dry_run,
             allow_project_switch,
             expected_previous_project.as_deref(),
+            backup_database,
         )
     })
     .await
@@ -244,6 +250,7 @@ fn progress(
     }
 }
 
+#[cfg(test)]
 fn run_full_deploy(
     window: Option<&tauri::Window>,
     bundle_dir: &str,
@@ -251,6 +258,26 @@ fn run_full_deploy(
     dry_run: bool,
     allow_project_switch: bool,
     expected_previous_project: Option<&str>,
+) -> Result<VersionDeployResult, String> {
+    run_full_deploy_with_options(
+        window,
+        bundle_dir,
+        install_dir,
+        dry_run,
+        allow_project_switch,
+        expected_previous_project,
+        true,
+    )
+}
+
+fn run_full_deploy_with_options(
+    window: Option<&tauri::Window>,
+    bundle_dir: &str,
+    install_dir: &str,
+    dry_run: bool,
+    allow_project_switch: bool,
+    expected_previous_project: Option<&str>,
+    backup_database: bool,
 ) -> Result<VersionDeployResult, String> {
     let started = Instant::now();
     progress(
@@ -275,12 +302,13 @@ fn run_full_deploy(
         deployment_tx::ensure_no_incomplete_transaction(&install_root)?;
         Some(lock)
     };
-    let plan = build_plan(
+    let plan = build_plan_with_options(
         bundle_dir,
         install_dir,
         allow_project_switch,
         dry_run,
         expected_previous_project,
+        backup_database,
     )?;
     let _project_locks = if dry_run {
         Vec::new()
@@ -522,12 +550,17 @@ fn execute_new_version(
         transaction.snapshot_dir
     ));
 
+    let has_backup_volumes = plan.volumes.iter().any(|volume| volume.backup);
     progress(
         window,
         "备份数据卷",
         24,
         "running",
-        "冷备数据库数据",
+        if has_backup_volumes {
+            "冷备数据库数据"
+        } else {
+            "已按选择跳过数据库备份"
+        },
     );
     transaction
         .set_phase(&plan.install_root, PHASE_SNAPSHOTTING_DATA)
@@ -1202,12 +1235,31 @@ fn transaction_compose_path(install: &Path, stored: &str) -> PathBuf {
     install.join(stored)
 }
 
+#[cfg(test)]
 fn build_plan(
     bundle_dir: &str,
     install_dir: &str,
     allow_project_switch: bool,
     dry_run: bool,
     expected_previous_project: Option<&str>,
+) -> Result<FullDeployPlan, String> {
+    build_plan_with_options(
+        bundle_dir,
+        install_dir,
+        allow_project_switch,
+        dry_run,
+        expected_previous_project,
+        true,
+    )
+}
+
+fn build_plan_with_options(
+    bundle_dir: &str,
+    install_dir: &str,
+    allow_project_switch: bool,
+    dry_run: bool,
+    expected_previous_project: Option<&str>,
+    backup_database: bool,
 ) -> Result<FullDeployPlan, String> {
     let bundle_root =
         fs::canonicalize(bundle_dir.trim()).map_err(|_| "无法访问交付包目录".to_string())?;
@@ -1398,6 +1450,7 @@ fn build_plan(
         current_config.as_ref(),
         project_changed,
         &preserved_volumes,
+        backup_database,
         &mut warnings,
     )?;
     let mut managed_paths: BTreeSet<String> = artifacts
@@ -1656,6 +1709,7 @@ fn volume_plans(
     current: Option<&Value>,
     project_changed: bool,
     preserved_volumes: &[String],
+    backup_database: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<VolumePlan>, String> {
     let data = bundle
@@ -1668,9 +1722,9 @@ fn volume_plans(
     let bindings = super::deployment_image_bindings::local_bindings(install)?;
     let mut verified_backup_images = BTreeSet::new();
     for volume in &data.volumes {
-        // 只有数据库卷需要冷备。其余数据卷由 Docker 保留，回滚时重启上一版本即可。
-        let backup = volume_backup_required(bundle, &volume.service);
-        let actual = resolved_volume_name(incoming, &volume.name, backup)?;
+        // 只有开启数据库备份且属于数据库卷时才冷备。其余数据卷由 Docker 保留，回滚时重启上一版本即可。
+        let backup = backup_database && volume_backup_required(bundle, &volume.service);
+        let actual = resolved_volume_name(incoming, &volume.name, !backup)?;
         ensure_volume_mounted_by(incoming, &volume.service, &volume.name)?;
         let mut image = String::new();
         if backup {
@@ -1738,7 +1792,7 @@ fn volume_plans(
                         "数据卷 {actual} 与上一项目的实际卷同名，切换后会继续使用该卷中的现有数据"
                     ));
                 }
-            } else if resolved_volume_name(current, &volume.name, backup)? != actual {
+            } else if resolved_volume_name(current, &volume.name, !backup)? != actual {
                 return Err(format!(
                     "新旧版本的数据卷 {} 实际名称不一致，已停止部署",
                     volume.name

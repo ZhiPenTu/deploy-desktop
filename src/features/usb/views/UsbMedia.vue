@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <h2 class="page-title">USB 中转</h2>
-        <p class="page-subtitle">将交付包与离线镜像包写入 USB 介质，或从介质读取后用于部署更新</p>
+        <p class="page-subtitle">将交付包、离线镜像包和 Docker 环境离线包写入 USB 介质，或从介质读取后用于离线部署</p>
       </div>
       <div class="header-actions">
         <el-button :loading="refreshing" :disabled="transferBusy" @click="refreshAll">
@@ -30,7 +30,7 @@
       <div class="empty-state">
         <span class="empty-title">尚未选择 USB 介质目录</span>
         <span class="empty-hint">
-          将 U 盘或移动硬盘连接到电脑，选择一个目录作为中转介质。写入后可在另一台电脑上读取交付包与镜像包。
+          将 U 盘或移动硬盘连接到电脑，选择一个目录作为中转介质。写入后可在另一台电脑上读取交付包、镜像包与 Docker 环境离线包。
         </span>
         <el-button type="primary" :disabled="!desktopAvailable" @click="chooseMediaDir">
           选择介质目录
@@ -69,11 +69,12 @@
         <div v-if="scan" class="summary-meta">
           <span>交付包 {{ artifactCount }} 个</span>
           <span>镜像包 {{ imageCount }} 个</span>
+          <span>环境包 {{ dockerCount }} 个</span>
           <span>合计 {{ formatSize(scan?.totalBytes || 0) }}</span>
         </div>
         <p v-else-if="scanning" class="summary-hint">正在读取所选目录</p>
         <p v-if="scan && !scan.exists && !scan.entries.length && !scan.manifestError" class="summary-hint">
-          所选目录中还没有交付包，首次写入时会创建「部署舱介质」文件夹。
+          所选目录中还没有中转文件，首次写入时会创建「deploy-cabin-media」文件夹。
         </p>
       </div>
 
@@ -88,11 +89,16 @@
             :offline-scan="offlineScan"
             :packages-loading="packagesLoading"
             :packages-error="packagesError"
+            :local-docker-bundles="localDockerBundles"
+            :docker-bundles-loading="dockerBundlesLoading"
+            :docker-bundles-error="dockerBundlesError"
             :desktop-available="desktopAvailable"
             @refresh-bundles="loadBundles"
             @refresh-packages="loadPackages"
+            @refresh-docker-bundles="loadDockerBundles"
             @exported="handleExported"
             @go-images="emit('go-images')"
+            @go-packages="emit('go-packages')"
             @busy-change="transferBusy = $event"
           />
         </el-tab-pane>
@@ -121,6 +127,7 @@ import { Refresh } from '@element-plus/icons-vue';
 import {
   isDesktopApp,
   listLocalArtifactBundles,
+  listLocalDockerBundles,
   scanOfflinePackages,
   scanUsbMedia,
   selectLocalPath
@@ -130,7 +137,7 @@ import { formatSize } from '../../../shared/format.js';
 import UsbWritePanel from '../components/UsbWritePanel.vue';
 import UsbReadPanel from '../components/UsbReadPanel.vue';
 
-const emit = defineEmits(['go-wizard', 'go-images']);
+const emit = defineEmits(['go-wizard', 'go-images', 'go-packages']);
 
 const desktopAvailable = isDesktopApp();
 const mediaDir = ref('');
@@ -144,16 +151,26 @@ const bundlesError = ref('');
 const offlineScan = ref(null);
 const packagesLoading = ref(false);
 const packagesError = ref('');
+const localDockerBundles = ref([]);
+const dockerBundlesLoading = ref(false);
+const dockerBundlesError = ref('');
 const transferBusy = ref(false);
 
 const refreshing = computed(
-  () => scanning.value || bundlesLoading.value || packagesLoading.value
+  () =>
+    scanning.value ||
+    bundlesLoading.value ||
+    packagesLoading.value ||
+    dockerBundlesLoading.value
 );
 const artifactCount = computed(
   () => (scan.value?.entries || []).filter((entry) => entry.kind === 'artifact').length
 );
 const imageCount = computed(
   () => (scan.value?.entries || []).filter((entry) => entry.kind === 'image').length
+);
+const dockerCount = computed(
+  () => (scan.value?.entries || []).filter((entry) => entry.kind === 'docker').length
 );
 
 async function loadBundles() {
@@ -177,6 +194,18 @@ async function loadPackages() {
     packagesError.value = errorText(readError, '读取本机离线镜像包失败，请重试。');
   } finally {
     packagesLoading.value = false;
+  }
+}
+
+async function loadDockerBundles() {
+  dockerBundlesLoading.value = true;
+  dockerBundlesError.value = '';
+  try {
+    localDockerBundles.value = await listLocalDockerBundles();
+  } catch (readError) {
+    dockerBundlesError.value = errorText(readError, '读取本机 Docker 环境离线包失败，请重试。');
+  } finally {
+    dockerBundlesLoading.value = false;
   }
 }
 
@@ -206,7 +235,7 @@ async function loadScan() {
 
 async function refreshAll() {
   if (!desktopAvailable) return;
-  await Promise.all([loadBundles(), loadPackages(), loadScan()]);
+  await Promise.all([loadBundles(), loadPackages(), loadDockerBundles(), loadScan()]);
 }
 
 async function chooseMediaDir() {
@@ -234,6 +263,7 @@ function handleExported(result) {
 
 function handleImported() {
   loadPackages();
+  loadDockerBundles();
 }
 
 function handleDeploy(preset) {

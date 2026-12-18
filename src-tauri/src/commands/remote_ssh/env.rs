@@ -567,6 +567,8 @@ pub(crate) fn remote_compose_action(
         "stop" => format!("stop{service_arg}"),
         "restart" => format!("restart{service_arg}"),
         "down" => "down".to_string(),
+        "remove_containers" => format!("rm -s -f{service_arg}"),
+        "remove_volumes" | "remove_networks" => String::new(),
         other => return Err(format!("不支持的 Compose 操作: {other}")),
     };
 
@@ -613,6 +615,65 @@ pub(crate) fn remote_compose_action(
         target: "compose",
         "远程 Compose 操作：动作={action} 目标={user}@{host}:{port} 目录={deploy_dir} 服务={target_service}"
     );
+    let run_block = match action {
+        "remove_volumes" => r#"if docker compose version >/dev/null 2>&1; then
+  PROJECT=$(docker compose "${ENV_ARGS[@]}" "${COMPOSE_ARGS[@]}" config --format json 2>/dev/null | sed -n 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+else
+  PROJECT=$(basename "$(dirname "$(readlink -f "$COMPOSE_FILE" 2>/dev/null || echo "$COMPOSE_FILE")")")
+fi
+if [ -z "$PROJECT" ]; then
+  echo "无法解析当前 Compose 项目名称" >&2
+  exit 4
+fi
+VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")
+if [ -z "$VOLS" ]; then
+  echo "未发现可删除的项目数据卷"
+  exit 0
+fi
+COUNT=$(printf '%s\n' "$VOLS" | sed '/^$/d' | wc -l | tr -d ' ')
+if ! ERR=$(docker volume rm $VOLS 2>&1 >/dev/null); then
+  if printf '%s' "$ERR" | grep -qiE 'in use|active endpoints'; then
+    echo "存在容器正在使用数据卷，请先删除容器后再删除卷。" >&2
+  else
+    echo "删除项目数据卷失败：$ERR" >&2
+  fi
+  exit 5
+fi
+echo "已删除 ${COUNT} 个项目数据卷""#
+            .to_string(),
+        "remove_networks" => r#"if docker compose version >/dev/null 2>&1; then
+  PROJECT=$(docker compose "${ENV_ARGS[@]}" "${COMPOSE_ARGS[@]}" config --format json 2>/dev/null | sed -n 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+else
+  PROJECT=$(basename "$(dirname "$(readlink -f "$COMPOSE_FILE" 2>/dev/null || echo "$COMPOSE_FILE")")")
+fi
+if [ -z "$PROJECT" ]; then
+  echo "无法解析当前 Compose 项目名称" >&2
+  exit 4
+fi
+NETS=$(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT")
+if [ -z "$NETS" ]; then
+  echo "未发现可删除的项目网络"
+  exit 0
+fi
+COUNT=$(printf '%s\n' "$NETS" | sed '/^$/d' | wc -l | tr -d ' ')
+if ! ERR=$(docker network rm $NETS 2>&1 >/dev/null); then
+  if printf '%s' "$ERR" | grep -qiE 'in use|active endpoints'; then
+    echo "存在容器仍连接到网络，请先删除容器后再删除网络。" >&2
+  else
+    echo "删除项目网络失败：$ERR" >&2
+  fi
+  exit 5
+fi
+echo "已删除 ${COUNT} 个项目网络""#
+            .to_string(),
+        _ => format!(
+            r#"if docker compose version >/dev/null 2>&1; then
+  docker compose "${{ENV_ARGS[@]}}" "${{COMPOSE_ARGS[@]}}" {action_arg}
+else
+  docker-compose "${{ENV_ARGS[@]}}" "${{COMPOSE_ARGS[@]}}" {action_arg}
+fi"#
+        ),
+    };
     let script = format!(
         r#"set -e
 DEPLOY={deploy}
@@ -622,12 +683,31 @@ if [ ! -d "$DEPLOY" ]; then
 fi
 cd "$DEPLOY"
 COMPOSE_FILE=""
-for candidate in {list}; do
-  if [ -f "$candidate" ]; then
-    COMPOSE_FILE="$candidate"
-    break
+for rec in ".deploy-desktop/deployed.json" "../.deploy-desktop/deployed.json"; do
+  if [ -f "$rec" ]; then
+    STORED=$(sed -n 's/.*"effectiveCompose"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$rec" | head -n 1)
+    case "$STORED" in
+      ""|/*|..|../*|*/../*) ;;
+      *)
+        if [ -f "$STORED" ]; then
+          COMPOSE_FILE="$STORED"
+          break
+        elif [ -f "../$STORED" ]; then
+          COMPOSE_FILE="../$STORED"
+          break
+        fi
+        ;;
+    esac
   fi
 done
+if [ -z "$COMPOSE_FILE" ]; then
+  for candidate in {list}; do
+    if [ -f "$candidate" ]; then
+      COMPOSE_FILE="$candidate"
+      break
+    fi
+  done
+fi
 if [ -z "$COMPOSE_FILE" ]; then
   echo "目标目录及其 deploy/ 子目录未找到可用的 Compose 清单" >&2
   exit 3
@@ -643,16 +723,12 @@ COMPOSE_ARGS=(-f "$COMPOSE_FILE")
 if [ -n "$DEPLOY_IMAGE_OVERRIDE" ]; then
   COMPOSE_ARGS+=(-f "$DEPLOY_IMAGE_OVERRIDE")
 fi
-if docker compose version >/dev/null 2>&1; then
-  docker compose "${{ENV_ARGS[@]}}" "${{COMPOSE_ARGS[@]}}" {action}
-else
-  docker-compose "${{ENV_ARGS[@]}}" "${{COMPOSE_ARGS[@]}}" {action}
-fi
+{run_block}
 "#,
         deploy = shell_quote(deploy_dir),
         missing = DEPLOY_DIR_MISSING,
         list = list,
-        action = action_arg,
+        run_block = run_block,
         override_variable = override_path
             .as_deref()
             .map(shell_quote)

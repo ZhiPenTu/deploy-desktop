@@ -25,6 +25,7 @@ pub struct LocalEnvInfo {
     pub docker_installed: bool,
     pub docker_version: Option<String>,
     pub docker_running: bool,
+    pub docker_permission_denied: bool,
     pub compose_installed: bool,
     pub compose_version: Option<String>,
     pub ports: Vec<PortStatus>,
@@ -70,7 +71,7 @@ pub(crate) fn check_local_env_blocking(target_dir: Option<String>) -> Result<Loc
         issues.push("未检测到 Docker 运行环境 (需执行离线安装 Docker)".to_string());
     } else if !docker_running {
         if docker_permission_denied {
-            issues.push("当前用户无权访问 Docker，请把用户加入 docker 用户组后重新登录".to_string());
+            issues.push("当前用户无权访问 Docker，请点击“一键修复 Docker 权限”授权后重试".to_string());
         } else {
             issues.push(
                 "Docker 服务未处于运行状态 (需启动 dockerd / systemctl start docker)".to_string(),
@@ -123,6 +124,7 @@ pub(crate) fn check_local_env_blocking(target_dir: Option<String>) -> Result<Loc
         docker_installed,
         docker_version,
         docker_running,
+        docker_permission_denied,
         compose_installed,
         compose_version,
         ports: Vec::new(),

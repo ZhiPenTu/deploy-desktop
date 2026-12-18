@@ -24,6 +24,7 @@
 | `sw_vers`、`sysctl` | `env.rs` | macOS 版本与内存 | 已在 macOS 分支内 | 保留 |
 | `powershell` | `core/disk.rs` | Windows 磁盘空间 | 已在 Windows 分支内 | 保留，隐藏窗口 |
 | `tar`、`cp`、`chmod`、`systemctl` | `docker_engine.rs` | 离线安装 Docker 引擎 | 函数开头已限定 Linux | 保留 |
+| `sudo`、`usermod`、`groupadd`、`visudo`、`id` | `docker_setup.rs` | Linux 本机 Docker 免密降级与一键权限修复 | 已在 `#[cfg(target_os = "linux")]` 分支内，非 Linux 返回明确提示 | 保留 |
 | `bash` | `remote_ssh/env.rs`（`find_deploy_script` 路径） | 执行局域网部署脚本 | Windows 默认没有 bash | 该功能应仅对 macOS / Linux 开放，界面明确说明 |
 
 ## MCP 服务（Node）

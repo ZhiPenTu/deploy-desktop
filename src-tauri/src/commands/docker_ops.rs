@@ -53,6 +53,44 @@ pub(crate) fn active_compose_relative() -> Option<String> {
     }
 }
 
+fn deployed_record_compose(root: &Path) -> Option<std::path::PathBuf> {
+    let mut install_candidates = vec![root.to_path_buf()];
+    if let Some(parent) = root.parent() {
+        if !parent.as_os_str().is_empty() {
+            install_candidates.push(parent.to_path_buf());
+        }
+    }
+    for install_dir in install_candidates {
+        let record_path = install_dir.join(".deploy-desktop").join("deployed.json");
+        let Ok(content) = fs::read_to_string(&record_path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
+            continue;
+        };
+        let Some(relative) = value
+            .get("effectiveCompose")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            continue;
+        };
+        let rel_path = Path::new(relative);
+        if !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+        {
+            continue;
+        }
+        let candidate = install_dir.join(rel_path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 pub fn resolve_compose_file(root: &Path) -> Option<std::path::PathBuf> {
     if let Some(relative) = active_compose_relative() {
         let declared = root.join(&relative);
@@ -63,6 +101,9 @@ pub fn resolve_compose_file(root: &Path) -> Option<std::path::PathBuf> {
         if nested.is_file() {
             return Some(nested);
         }
+    }
+    if let Some(recorded) = deployed_record_compose(root) {
+        return Some(recorded);
     }
     SEARCH_CANDIDATES
         .iter()
@@ -515,6 +556,107 @@ pub async fn docker_compose_action(
     .await
 }
 
+fn remove_local_compose_resources(
+    base_args: &[String],
+    working_dir: &Path,
+    action: &str,
+) -> Result<ComposeActionResult, String> {
+    let mut cfg_args = base_args.to_vec();
+    cfg_args.extend(["config".to_string(), "--format".to_string(), "json".to_string()]);
+    let cfg_out = super::docker_setup::docker_command()
+        .args(&cfg_args)
+        .current_dir(crate::core::path_guard::docker_path(working_dir))
+        .output()
+        .map_err(|error| format!("无法解析 Compose 项目配置：{error}"))?;
+    if !cfg_out.status.success() {
+        let stderr = String::from_utf8_lossy(&cfg_out.stderr).trim().to_string();
+        return Ok(ComposeActionResult {
+            success: false,
+            output: stderr.clone(),
+            error: Some(if stderr.is_empty() {
+                "无法解析当前 Compose 项目名称".to_string()
+            } else {
+                compose_failure_message(&stderr)
+            }),
+        });
+    }
+    let project_name = serde_json::from_slice::<serde_json::Value>(&cfg_out.stdout)
+        .ok()
+        .and_then(|val| val.get("name").and_then(serde_json::Value::as_str).map(str::to_string))
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| "无法从 Compose 清单中解析项目名称".to_string())?;
+
+    let is_volume = action == "remove_volumes";
+    let (resource_cmd, label_name, in_use_hint) = if is_volume {
+        ("volume", "数据卷", "存在容器正在使用数据卷，请先删除容器后再删除卷。")
+    } else {
+        ("network", "网络", "存在容器仍连接到网络，请先删除容器后再删除网络。")
+    };
+
+    let list_out = super::docker_setup::docker_command()
+        .args([
+            resource_cmd,
+            "ls",
+            "-q",
+            "--filter",
+            &format!("label=com.docker.compose.project={project_name}"),
+        ])
+        .output()
+        .map_err(|error| format!("查询项目{label_name}失败：{error}"))?;
+    if !list_out.status.success() {
+        let stderr = String::from_utf8_lossy(&list_out.stderr).trim().to_string();
+        return Ok(ComposeActionResult {
+            success: false,
+            output: stderr.clone(),
+            error: Some(format!("查询项目{label_name}失败：{stderr}")),
+        });
+    }
+    let items: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect();
+    if items.is_empty() {
+        return Ok(ComposeActionResult {
+            success: true,
+            output: format!("未发现可删除的项目{label_name}"),
+            error: None,
+        });
+    }
+
+    let mut rm_cmd = super::docker_setup::docker_command();
+    rm_cmd.args([resource_cmd, "rm"]);
+    rm_cmd.args(&items);
+    let rm_out = rm_cmd
+        .output()
+        .map_err(|error| format!("删除项目{label_name}失败：{error}"))?;
+    let stdout = String::from_utf8_lossy(&rm_out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&rm_out.stderr).trim().to_string();
+    let combined = format!("{stdout}\n{stderr}").trim().to_string();
+    if rm_out.status.success() {
+        Ok(ComposeActionResult {
+            success: true,
+            output: format!("已删除 {} 个项目{label_name}：{}", items.len(), items.join("、")),
+            error: None,
+        })
+    } else {
+        let lower = stderr.to_lowercase();
+        let message = if lower.contains("in use") || lower.contains("active endpoints") {
+            in_use_hint.to_string()
+        } else if stderr.is_empty() {
+            format!("删除项目{label_name}失败")
+        } else {
+            stderr
+        };
+        Ok(ComposeActionResult {
+            success: false,
+            output: combined,
+            error: Some(message),
+        })
+    }
+}
+
 pub(crate) fn docker_compose_action_blocking(
     deploy_dir: String,
     action: String, // "up", "stop", "restart", "down"
@@ -592,6 +734,21 @@ pub(crate) fn docker_compose_action_blocking(
         }
         "down" => {
             args.push("down".to_string());
+        }
+        "remove_containers" => {
+            args.push("rm".to_string());
+            args.push("-s".to_string());
+            args.push("-f".to_string());
+            if let Some(s) = service {
+                args.push(s);
+            }
+        }
+        "remove_volumes" | "remove_networks" => {
+            return remove_local_compose_resources(
+                &args,
+                compose_file.parent().unwrap_or(root),
+                action.as_str(),
+            );
         }
         _ => return Err(format!("不支持的 Compose 操作: {}", action)),
     }
@@ -830,6 +987,25 @@ mod tests {
 
         let from_root = resolve_env_files_for_dir(&root);
         assert_eq!(from_root, from_deploy);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn resolve_compose_file_reads_effective_compose_from_deployed_record() {
+        let root = temp_root("deployed-record-compose");
+        fs::create_dir_all(root.join("deploy")).unwrap();
+        fs::create_dir_all(root.join(".deploy-desktop")).unwrap();
+        let lowmem = root.join("deploy/docker-compose.lowmem.yml");
+        fs::write(&lowmem, "services: {}\n").unwrap();
+        fs::write(
+            root.join(".deploy-desktop/deployed.json"),
+            r#"{"effectiveCompose": "deploy/docker-compose.lowmem.yml"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(resolve_compose_file(&root), Some(lowmem.clone()));
+        assert_eq!(resolve_compose_file(&root.join("deploy")), Some(lowmem));
 
         fs::remove_dir_all(&root).ok();
     }

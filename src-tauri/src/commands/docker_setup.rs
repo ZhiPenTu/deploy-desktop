@@ -2,6 +2,8 @@ use serde::Serialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use crate::core::process::{self, Input, Options};
@@ -15,6 +17,20 @@ pub struct DockerInstallation {
     pub os: String,
     pub installed: bool,
     pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FixDockerPermissionResult {
+    pub ready_now: bool,
+    pub message: String,
+}
+
+#[tauri::command]
+pub async fn fix_local_docker_permission(
+    sudo_password: Option<String>,
+) -> Result<FixDockerPermissionResult, String> {
+    super::blocking::run(move || fix_local_docker_permission_blocking(sudo_password)).await
 }
 
 #[tauri::command]
@@ -213,6 +229,51 @@ pub(crate) fn docker_path_env() -> Option<OsString> {
     }
 }
 
+#[cfg(target_os = "linux")]
+const LOCAL_DOCKER_MODE_UNKNOWN: u8 = 0;
+#[cfg(target_os = "linux")]
+const LOCAL_DOCKER_MODE_DIRECT: u8 = 1;
+#[cfg(target_os = "linux")]
+const LOCAL_DOCKER_MODE_SUDO: u8 = 2;
+
+#[cfg(target_os = "linux")]
+static LOCAL_DOCKER_SUDO_MODE: AtomicU8 = AtomicU8::new(LOCAL_DOCKER_MODE_UNKNOWN);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reset_local_docker_sudo_cache() {
+    LOCAL_DOCKER_SUDO_MODE.store(LOCAL_DOCKER_MODE_UNKNOWN, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
+fn should_use_local_docker_sudo(binary: &Path) -> bool {
+    match LOCAL_DOCKER_SUDO_MODE.load(Ordering::SeqCst) {
+        LOCAL_DOCKER_MODE_DIRECT => return false,
+        LOCAL_DOCKER_MODE_SUDO => return true,
+        _ => {}
+    }
+
+    let mut direct = Command::new(binary);
+    direct.arg("info");
+    if let Ok(output) = run_docker_check(direct, Duration::from_secs(5)) {
+        if output.status.success() {
+            LOCAL_DOCKER_SUDO_MODE.store(LOCAL_DOCKER_MODE_DIRECT, Ordering::SeqCst);
+            return false;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if docker_socket_permission_denied(&stderr) {
+            let mut sudo_probe = Command::new("sudo");
+            sudo_probe.args(["-n"]).arg(binary).arg("info");
+            if let Ok(sudo_out) = run_docker_check(sudo_probe, Duration::from_secs(5)) {
+                if sudo_out.status.success() {
+                    LOCAL_DOCKER_SUDO_MODE.store(LOCAL_DOCKER_MODE_SUDO, Ordering::SeqCst);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn docker_command() -> Command {
     let binary = find_docker_binary().unwrap_or_else(|| {
         PathBuf::from(if cfg!(windows) {
@@ -221,6 +282,15 @@ pub(crate) fn docker_command() -> Command {
             "docker"
         })
     });
+    #[cfg(target_os = "linux")]
+    let mut command = if should_use_local_docker_sudo(&binary) {
+        let mut cmd = Command::new("sudo");
+        cmd.arg("-n").arg(&binary);
+        cmd
+    } else {
+        Command::new(&binary)
+    };
+    #[cfg(not(target_os = "linux"))]
     let mut command = Command::new(binary);
     process::hide_console(&mut command);
     if let Some(path) = docker_path_env() {
@@ -263,12 +333,224 @@ pub(crate) fn docker_compose_command() -> Command {
                 "docker-compose"
             })
         });
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let docker_bin = find_docker_binary().unwrap_or_else(|| PathBuf::from("docker"));
+        if should_use_local_docker_sudo(&docker_bin) {
+            let mut cmd = Command::new("sudo");
+            cmd.arg("-n").arg(&binary);
+            cmd
+        } else {
+            Command::new(&binary)
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
     let mut command = Command::new(binary);
     process::hide_console(&mut command);
     if let Some(path) = docker_path_env() {
         command.env("PATH", path);
     }
     command
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_linux_username(user: &str) -> Result<&str, String> {
+    let trimmed = user.trim();
+    if trimmed.is_empty() {
+        return Err("无法识别当前系统用户名，请检查登录环境后重试。".to_string());
+    }
+    if trimmed == "root" {
+        return Err("当前已是管理员账户，无需调整 Docker 用户组权限。".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err("当前系统用户名包含特殊字符，无法自动配置权限。".to_string());
+    }
+    Ok(trimmed)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_sudoers_binary_path(path: &Path) -> Result<String, String> {
+    if !path.is_absolute() {
+        return Err("Docker 可执行文件路径不是绝对路径，无法自动配置权限。".to_string());
+    }
+    let text = path
+        .to_str()
+        .ok_or_else(|| "Docker 可执行文件路径无法识别，无法自动配置权限。".to_string())?;
+    if text.is_empty()
+        || text.chars().any(|c| {
+            c.is_whitespace() || matches!(c, ',' | ':' | '=' | '\\' | '"' | '\'' | ';' | '\n' | '\r')
+        })
+    {
+        return Err("Docker 可执行文件路径包含特殊字符，无法自动配置权限。".to_string());
+    }
+    Ok(text.to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_docker_sudoers_rule(
+    user: &str,
+    docker_bin: &Path,
+    compose_bin: Option<&Path>,
+) -> Result<String, String> {
+    let safe_user = validate_linux_username(user)?;
+    let mut bins = vec![validate_sudoers_binary_path(docker_bin)?];
+    if let Some(compose) = compose_bin {
+        if let Ok(path) = validate_sudoers_binary_path(compose) {
+            if !bins.contains(&path) {
+                bins.push(path);
+            }
+        }
+    }
+    Ok(format!(
+        "Defaults:{safe_user} env_keep += \"DOCKER_CONFIG DOCKER_HOST DOCKER_CONTEXT\"\n{safe_user} ALL=(root) NOPASSWD: {}\n",
+        bins.join(", ")
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fix_local_docker_permission_blocking(
+    _sudo_password: Option<String>,
+) -> Result<FixDockerPermissionResult, String> {
+    Err("当前系统无需执行 Linux Docker 用户组修复，请检查 Docker Desktop 运行状态和系统权限设置。".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn current_linux_username() -> Result<String, String> {
+    if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")) {
+        let trimmed = user.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let output = Command::new("id")
+        .arg("-un")
+        .output()
+        .map_err(|_| "无法获取当前系统用户名，请检查登录环境后重试。".to_string())?;
+    if output.status.success() {
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !name.is_empty() {
+            return Ok(name);
+        }
+    }
+    Err("无法获取当前系统用户名，请检查登录环境后重试。".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn fix_local_docker_permission_blocking(
+    sudo_password: Option<String>,
+) -> Result<FixDockerPermissionResult, String> {
+    let username = current_linux_username()?;
+    let safe_user = validate_linux_username(&username)?.to_string();
+    let docker_bin = find_docker_binary()
+        .ok_or_else(|| "未检测到本机 Docker，请先安装 Docker 后再调整权限。".to_string())?;
+    let compose_bin = compose_binary_candidates()
+        .into_iter()
+        .find(|path| path.is_file());
+    let sudoers_rule = build_docker_sudoers_rule(&safe_user, &docker_bin, compose_bin.as_deref())?;
+
+    let nopasswd = Command::new("sudo")
+        .args(["-n", "true"])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+
+    let password = sudo_password
+        .map(|p| p.trim_end_matches(['\r', '\n']).to_string())
+        .filter(|p| !p.is_empty());
+
+    if !nopasswd && password.is_none() {
+        return Err("需要输入当前用户的登录密码以获取管理员权限。".to_string());
+    }
+
+    // 静态脚本：加入 docker 组，并在 visudo 校验通过时写入仅限 docker 二进制的最小免密规则。
+    const FIX_SCRIPT: &str = r#"set -e
+USER_NAME="$1"
+RULE_CONTENT="$2"
+if command -v groupadd >/dev/null 2>&1; then
+  groupadd -f docker >/dev/null 2>&1 || true
+fi
+usermod -aG docker "$USER_NAME"
+if [ -d /etc/sudoers.d ] && command -v visudo >/dev/null 2>&1; then
+  TMP_FILE="$(mktemp /tmp/deploy-desktop-sudoers.XXXXXX)"
+  trap 'rm -f "$TMP_FILE"' EXIT
+  printf '%s' "$RULE_CONTENT" > "$TMP_FILE"
+  chmod 0440 "$TMP_FILE"
+  if visudo -cf "$TMP_FILE" >/dev/null 2>&1; then
+    mv -f "$TMP_FILE" /etc/sudoers.d/deploy-desktop-docker
+    chmod 0440 /etc/sudoers.d/deploy-desktop-docker
+  fi
+fi
+"#;
+
+    let mut command = Command::new("sudo");
+    if nopasswd {
+        command.arg("-n");
+    } else {
+        command.args(["-S", "-p", ""]);
+    }
+    command.args(["/bin/sh", "-c", FIX_SCRIPT, "deploy-docker-perm", &safe_user, &sudoers_rule]);
+
+    let input = match password {
+        Some(pass) if !nopasswd => Input::Bytes(format!("{pass}\n").into_bytes()),
+        _ => Input::None,
+    };
+
+    let output = process::run(
+        command,
+        input,
+        Options {
+            timeout: Duration::from_secs(30),
+            max_output: 64 * 1024,
+        },
+    )
+    .map_err(|_| "执行权限修复超时或失败，请确认系统已安装 sudo 并重试。".to_string())?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        if stderr.contains("incorrect password")
+            || stderr.contains("try again")
+            || stderr.contains("authentication failure")
+            || stderr.contains("sorry")
+            || stderr.contains("密码")
+        {
+            return Err("管理员密码验证失败，请确认输入的是当前用户的正确登录密码。".to_string());
+        }
+        if stderr.contains("not in the sudoers") || stderr.contains("不在 sudoers") {
+            return Err(format!(
+                "当前用户（{safe_user}）没有管理员（sudo）权限，请联系系统管理员将其加入 sudo 或 docker 用户组。"
+            ));
+        }
+        return Err("修复本机 Docker 权限失败，请确认当前用户具备管理员权限后重试。".to_string());
+    }
+
+    reset_local_docker_sudo_cache();
+    let ready_now = docker_command()
+        .arg("info")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+
+    log::info!(
+        target: "env",
+        "本机 Docker 权限修复完成（用户 {}，立即可用：{}）",
+        safe_user,
+        ready_now
+    );
+
+    if ready_now {
+        Ok(FixDockerPermissionResult {
+            ready_now: true,
+            message: "已授予当前用户 Docker 访问权限，无需重新登录，可立即继续操作。".to_string(),
+        })
+    } else {
+        Ok(FixDockerPermissionResult {
+            ready_now: false,
+            message: "已将当前用户加入 docker 用户组，请注销系统并重新登录后生效。".to_string(),
+        })
+    }
 }
 
 /// 判断错误输出是否为 Docker socket 权限不足，避免把文件权限问题误判为 Docker 权限。
@@ -682,5 +964,22 @@ mod tests {
         std::fs::write(&binary, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         binary
+    }
+
+    #[test]
+    fn build_docker_sudoers_rule_validates_user_and_paths() {
+        let rule = build_docker_sudoers_rule(
+            "tietong",
+            Path::new("/usr/bin/docker"),
+            Some(Path::new("/usr/local/bin/docker-compose")),
+        )
+        .unwrap();
+        assert!(rule.contains("Defaults:tietong env_keep += \"DOCKER_CONFIG DOCKER_HOST DOCKER_CONTEXT\""));
+        assert!(rule.contains("tietong ALL=(root) NOPASSWD: /usr/bin/docker, /usr/local/bin/docker-compose"));
+
+        assert!(build_docker_sudoers_rule("root", Path::new("/usr/bin/docker"), None).is_err());
+        assert!(build_docker_sudoers_rule("bad user", Path::new("/usr/bin/docker"), None).is_err());
+        assert!(build_docker_sudoers_rule("tietong", Path::new("docker"), None).is_err());
+        assert!(build_docker_sudoers_rule("tietong", Path::new("/usr/bin/doc,ker"), None).is_err());
     }
 }

@@ -44,7 +44,7 @@ pub(super) fn cached_bundle_dir(
     if archive.is_file() || source.cache_scope_changed {
         return None;
     }
-    let expected = config_root.join("bundles").join(&source.id).join(version);
+    let expected = bundles_dir(config_root).join(&source.id).join(version);
     bundle_has_version(&expected, version).then_some(expected)
 }
 
@@ -65,7 +65,7 @@ pub(super) fn attach_source_cache(config_root: &Path, source: &mut ArtifactSourc
     source.last_bundle_dir = release.local_dir;
     source.last_bundle_archive = release.local_archive;
     if validate_source_id(&source.id).is_ok() {
-        let root = config_root.join("bundles").join(&source.id);
+        let root = bundles_dir(config_root).join(&source.id);
         if root.is_dir() {
             source.local_cache_dir = root.to_string_lossy().into_owned();
         }
@@ -86,9 +86,124 @@ pub(super) fn bundle_has_version(dir: &Path, version: &str) -> bool {
 /// 制品源目录下某个版本的原始交付包路径。
 pub(super) fn local_archive_path(config_root: &Path, source_id: &str, version: &str) -> PathBuf {
     archive_path(
-        &config_root.join("bundles").join(source_id),
+        &bundles_dir(config_root).join(source_id),
         &safe_version_key(version),
     )
+}
+
+/// 统一的制品交付包保存根目录；生产环境与离线镜像包/Docker 环境离线包放在一起，并自动迁移旧缓存。
+pub(crate) fn bundles_dir(config_root: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        return config_root.join("bundles");
+    }
+    #[cfg(not(test))]
+    {
+        let target = crate::commands::image_library::effective_artifact_dir_at(config_root);
+        migrate_legacy_bundles(&config_root.join("bundles"), &target);
+        target
+    }
+}
+
+#[cfg(not(test))]
+fn migrate_legacy_bundles(legacy_root: &Path, target_root: &Path) {
+    use std::sync::{Mutex, OnceLock};
+    static MIGRATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = MIGRATE_LOCK.get_or_init(|| Mutex::new(())).lock();
+
+    if legacy_root == target_root || !legacy_root.is_dir() {
+        return;
+    }
+    migrate_dir_merge(legacy_root, target_root);
+    let _ = fs::remove_dir(legacy_root);
+}
+
+#[cfg(not(test))]
+fn migrate_dir_merge(src_dir: &Path, dst_dir: &Path) {
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return;
+    };
+    if fs::create_dir_all(dst_dir).is_err() {
+        return;
+    }
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let dest = dst_dir.join(&name);
+        if meta.is_dir() {
+            if dest.exists() {
+                if fs::symlink_metadata(&dest)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+                {
+                    migrate_dir_merge(&src, &dest);
+                    let _ = fs::remove_dir(&src);
+                }
+                continue;
+            }
+            if fs::rename(&src, &dest).is_ok() {
+                continue;
+            }
+            let staging = dst_dir.join(format!(
+                ".migrating-{}-{}",
+                name.to_string_lossy(),
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&staging);
+            if copy_recursive_no_symlinks(&src, &staging).is_ok()
+                && fs::rename(&staging, &dest).is_ok()
+            {
+                let _ = fs::remove_dir_all(&src);
+            } else {
+                let _ = fs::remove_dir_all(&staging);
+            }
+        } else if meta.is_file() {
+            if dest.exists() {
+                continue;
+            }
+            if fs::rename(&src, &dest).is_ok() {
+                continue;
+            }
+            let staging = dst_dir.join(format!(
+                ".migrating-{}-{}",
+                name.to_string_lossy(),
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&staging);
+            if fs::copy(&src, &staging).is_ok() && fs::rename(&staging, &dest).is_ok() {
+                let _ = fs::remove_file(&src);
+            } else {
+                let _ = fs::remove_file(&staging);
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn copy_recursive_no_symlinks(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dest)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_recursive_no_symlinks(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        fs::copy(src, dest)?;
+        Ok(())
+    } else {
+        Ok(())
+    }
 }
 
 pub(super) fn cached_bundle_archive(
@@ -289,7 +404,7 @@ pub(super) fn release_from_local_bundle(
 
 pub(super) fn local_bundle_dirs(config_root: &Path, source: &ArtifactSource) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(entries) = fs::read_dir(config_root.join("bundles").join(&source.id)) {
+    if let Ok(entries) = fs::read_dir(bundles_dir(config_root).join(&source.id)) {
         for entry in entries.flatten() {
             let path = entry.path();
             if !entry.file_name().to_string_lossy().starts_with('.') && path.is_dir() {
@@ -310,7 +425,7 @@ pub(super) fn local_bundle_dirs(config_root: &Path, source: &ArtifactSource) -> 
 /// 制品源目录下已下载的原始交付包。
 pub(super) fn local_bundle_archives(config_root: &Path, source: &ArtifactSource) -> Vec<PathBuf> {
     let mut archives = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(config_root.join("bundles").join(&source.id)) {
+    if let Ok(entries) = fs::read_dir(bundles_dir(config_root).join(&source.id)) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else {

@@ -40,13 +40,36 @@
           {{ safeText(issue) }}
         </li>
       </ul>
-      <div v-if="!environmentReady" class="auto-install">
+      <div
+        v-if="!isRemote && envData.docker_installed && !envData.docker_running && envData.docker_permission_denied"
+        class="auto-install"
+      >
+        <div class="auto-install-head">
+          <div>
+            <strong>修复本机 Docker 访问权限</strong>
+            <p class="field-hint">
+              已检测到本机 Docker，当前系统账户暂无访问权限。点击「一键修复权限」并输入当前账户密码即可授权。
+            </p>
+          </div>
+          <div class="action-row">
+            <el-button
+              type="primary"
+              :loading="fixingDockerPermission"
+              :disabled="busy"
+              @click="emit('fix-docker-permission')"
+            >
+              一键修复权限
+            </el-button>
+          </div>
+        </div>
+      </div>
+      <div v-if="!environmentReady && !(!isRemote && envData.docker_installed && !envData.docker_running && envData.docker_permission_denied)" class="auto-install">
         <div class="auto-install-head">
           <div>
             <strong>安装 Docker 与 Compose</strong>
             <p class="field-hint">
               选择离线包版本后点「一键安装」；已下载的版本断网也能安装，未下载的版本会先联网下载。
-              <el-button link type="primary" @click="emit('go-packages')">打开 Docker 环境离线包</el-button>
+              <el-button link type="primary" @click="emit('go-packages')">打开系统环境与离线包</el-button>
             </p>
           </div>
           <div class="action-row">
@@ -109,7 +132,9 @@ import { safeText } from '../domain/errors.js';
 
 defineProps({
   targetLabel: { type: String, default: '' },
+  isRemote: { type: Boolean, default: false },
   checkingEnv: { type: Boolean, default: false },
+  fixingDockerPermission: { type: Boolean, default: false },
   busy: { type: Boolean, default: false },
   envError: { type: String, default: '' },
   envData: { type: Object, default: null },
@@ -126,6 +151,7 @@ defineProps({
 
 const emit = defineEmits([
   'recheck',
+  'fix-docker-permission',
   'auto-install',
   'update:bundle-arch',
   'go-packages',

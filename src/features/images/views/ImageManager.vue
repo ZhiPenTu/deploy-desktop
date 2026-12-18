@@ -6,6 +6,9 @@
         <p class="page-subtitle">管理本机 Docker 镜像，按需导出离线包并分发到目标机</p>
       </div>
       <div class="header-actions">
+        <el-button v-if="resultLog || progress.length" @click="progressDialogVisible = true">
+          查看执行结果
+        </el-button>
         <el-button :loading="refreshing" @click="refreshAll">
           <el-icon><Refresh /></el-icon>
           <span>刷新</span>
@@ -57,31 +60,18 @@
       </el-tab-pane>
     </el-tabs>
 
-    <div v-if="progress.length" class="card-surface progress-card">
-      <div class="progress-head">
-        <span>执行进度</span>
-        <span class="hint">{{ progressMessage }}</span>
-      </div>
-      <el-progress :percentage="currentPercent" />
-      <div class="progress-list">
-        <div
-          v-for="(item, index) in progress.slice(-6)"
-          :key="`${item.reference || item.file_name}-${index}`"
-          class="progress-row"
-        >
-          <span class="progress-percent">{{ item.percent }}%</span>
-          <span class="progress-text">{{ item.message }}</span>
-        </div>
-      </div>
-    </div>
-
-    <div v-if="resultLog" class="card-surface result-card">
-      <div class="card-title-bar">
-        <h3>执行结果</h3>
-        <span class="hint">{{ resultTitle }}</span>
-      </div>
-      <pre class="output-log">{{ resultLog }}</pre>
-    </div>
+    <TaskProgressDialog
+      v-model:visible="progressDialogVisible"
+      :title="busyLocal ? '正在执行' : resultTitle || '执行结果'"
+      :running="busyLocal"
+      :percent="currentPercent"
+      :status="progressDialogStatus"
+      :stage-text="progressMessage"
+      :summary="busyLocal ? '' : resultTitle"
+      :summary-type="progressSummaryType"
+      :progress-rows="progress.slice(-12)"
+      :result-log="resultLog"
+    />
 
     <PullImageDialog
       v-model:visible="pullDialogVisible"
@@ -106,9 +96,10 @@
 
 <script setup>
 import { useDesktopProgress } from '../../../shared/composables/useDesktopProgress.js';
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Refresh } from '@element-plus/icons-vue';
+import TaskProgressDialog from '../../../shared/components/TaskProgressDialog.vue';
 import ImageListPanel from '../components/ImageListPanel.vue';
 import OfflinePackagesPanel from '../components/OfflinePackagesPanel.vue';
 import PullImageDialog from '../components/PullImageDialog.vue';
@@ -192,6 +183,7 @@ const warnProgressUnavailable = () => {
 const refreshing = computed(
   () => loadingImages.value || loadingPackages.value || loadingSettings.value
 );
+const progressDialogVisible = ref(false);
 const busyLocal = computed(
   () =>
     exporting.value ||
@@ -201,6 +193,21 @@ const busyLocal = computed(
     uploadingPackages.value ||
     pulling.value
 );
+const progressDialogStatus = computed(() => {
+  if (busyLocal.value) return '';
+  if (resultTitle.value.includes('失败') || /失败\s*[1-9]/.test(resultTitle.value)) {
+    return 'exception';
+  }
+  return currentPercent.value >= 100 || resultLog.value ? 'success' : '';
+});
+const progressSummaryType = computed(() => {
+  if (progressDialogStatus.value === 'exception') return 'warning';
+  if (progressDialogStatus.value === 'success') return 'success';
+  return 'info';
+});
+watch(busyLocal, (running) => {
+  if (running) progressDialogVisible.value = true;
+});
 const selectedImages = computed(() => imageSelection.value);
 const selectedPackages = computed(() => packageSelection.value);
 const currentPercent = computed(() => {

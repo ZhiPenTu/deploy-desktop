@@ -341,6 +341,7 @@ pub(crate) fn deploy_remote_full(
     dry_run: bool,
     allow_project_switch: bool,
     expected_previous_project: Option<&str>,
+    backup_database: bool,
 ) -> Result<VersionDeployResult, String> {
     let started = Instant::now();
     progress(window, "预检完整版本", 3, "running", "核对交付包与目标机");
@@ -385,6 +386,7 @@ pub(crate) fn deploy_remote_full(
         allow_project_switch,
         dry_run,
         expected_previous_project,
+        backup_database,
     )?;
     if dry_run {
         progress(
@@ -941,6 +943,7 @@ fn remote_preflight(
     allow_project_switch: bool,
     dry_run: bool,
     expected_previous_project: Option<&str>,
+    backup_database: bool,
 ) -> Result<RemotePlan, String> {
     let deploy_dir = remote_join(install, &bundle.deploy_source_rel());
     let record = remote_read_record(host, port, user, key, install)?;
@@ -1214,6 +1217,7 @@ fi
         has_deployment,
         project_changed,
         &preserved_volumes,
+        backup_database,
         &mut warnings,
     )?;
     let mut resources = remote_preflight_resources(
@@ -2166,6 +2170,7 @@ fn remote_volume_plans(
     had_deployment: bool,
     project_changed: bool,
     preserved_volumes: &[String],
+    backup_database: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<RemoteVolumePlan>, String> {
     let data = bundle
@@ -2176,8 +2181,9 @@ fn remote_volume_plans(
         .ok_or_else(|| "交付包缺少数据卷声明".to_string())?;
     let mut result = Vec::new();
     for volume in &data.volumes {
-        let backup = crate::commands::version_deploy::volume_backup_required(bundle, &volume.service);
-        let actual = volume_name(incoming, &volume.name, backup)?;
+        let backup =
+            backup_database && crate::commands::version_deploy::volume_backup_required(bundle, &volume.service);
+        let actual = volume_name(incoming, &volume.name, !backup)?;
         if !volume_mounted_by(incoming, &volume.service, &volume.name) {
             return Err(format!(
                 "数据卷 {} 未挂载到声明的服务 {}，请修正交付包",
@@ -2191,7 +2197,7 @@ fn remote_volume_plans(
                         "数据卷 {actual} 与上一项目的实际卷同名，切换后会继续使用该卷中的现有数据"
                     ));
                 }
-            } else if volume_name(current, &volume.name, backup)? != actual {
+            } else if volume_name(current, &volume.name, !backup)? != actual {
                 return Err(format!("新旧版本数据卷 {} 的实际名称不一致", volume.name));
             }
         }

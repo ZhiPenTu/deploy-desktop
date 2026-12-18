@@ -15,11 +15,17 @@
 
     <div class="log-toolbar card-surface">
       <div class="controls-left">
-        <el-select v-model="selectedContainer" placeholder="选择容器" style="width: 280px" @change="fetchLogs">
+        <el-select
+          v-model="selectedContainer"
+          placeholder="选择容器"
+          :loading="loadingContainers"
+          style="width: 280px"
+          @change="fetchLogs"
+        >
           <el-option
             v-for="c in containerOptions"
             :key="c.name"
-            :label="`${c.name} (${c.label})`"
+            :label="c.label && c.label !== c.name ? `${c.name} (${c.label})` : c.name"
             :value="c.name"
           />
         </el-select>
@@ -72,7 +78,12 @@
 import { ref, computed, onMounted, onScopeDispose, nextTick, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { ArrowLeft, CopyDocument, Refresh, Search } from '@element-plus/icons-vue';
-import { getServiceLogs, getRemoteServiceLogs } from '../../../api/tauri.js';
+import {
+  getContainersStatus,
+  getRemoteContainersStatus,
+  getServiceLogs,
+  getRemoteServiceLogs
+} from '../../../api/tauri.js';
 import { serviceOptions } from '../../../config/cluster.js';
 import { createRequestScope } from '../../../shared/async/requestScope.js';
 
@@ -90,8 +101,28 @@ const props = defineProps({
 defineEmits(['go-projects']);
 
 const isRemote = computed(() => props.connection.mode === 'remote');
+const discoveredContainers = ref([]);
+const loadingContainers = ref(false);
 
-const containerOptions = computed(() => serviceOptions());
+const containerOptions = computed(() => {
+  const configured = serviceOptions();
+  const seen = new Set(configured.map((item) => item.name));
+  const merged = [...configured];
+  for (const item of discoveredContainers.value) {
+    const name = String(item?.name || '').trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    merged.push({
+      name,
+      label: item.service_key || name
+    });
+  }
+  const initial = String(props.initialContainer || '').trim();
+  if (initial && !seen.has(initial)) {
+    merged.unshift({ name: initial, label: initial });
+  }
+  return merged;
+});
 
 const selectedContainer = ref(props.initialContainer || '');
 const tailLines = ref(300);
@@ -102,13 +133,26 @@ const autoRefresh = ref(false);
 const termBody = ref(null);
 let timer = null;
 const logRequests = createRequestScope();
+const containerRequests = createRequestScope();
+
+let appliedInitial = '';
+watch(
+  () => props.initialContainer,
+  (initial) => {
+    const preferred = String(initial || '').trim();
+    appliedInitial = preferred;
+    if (preferred) selectedContainer.value = preferred;
+  },
+  { immediate: true }
+);
 
 watch(
-  [containerOptions, () => props.initialContainer],
-  ([options, initial]) => {
-    const preferred = String(initial || '').trim();
-    if (preferred && options.some((option) => option.name === preferred)) {
-      selectedContainer.value = preferred;
+  containerOptions,
+  (options) => {
+    if (appliedInitial && options.some((option) => option.name === appliedInitial)) {
+      if (!selectedContainer.value) {
+        selectedContainer.value = appliedInitial;
+      }
       return;
     }
     if (!options.some((option) => option.name === selectedContainer.value)) {
@@ -117,6 +161,27 @@ watch(
   },
   { immediate: true }
 );
+
+const connectionSignature = computed(() =>
+  [
+    props.connection.mode,
+    props.connection.remoteHost,
+    props.connection.remotePort,
+    props.connection.remoteUser,
+    props.connection.remoteKey,
+    props.connection.installDir
+  ].join('|')
+);
+
+watch(connectionSignature, async () => {
+  autoRefresh.value = false;
+  handleAutoRefreshChange(false);
+  discoveredContainers.value = [];
+  rawLogs.value = '';
+  selectedContainer.value = String(props.initialContainer || '').trim();
+  await loadContainers();
+  await fetchLogs();
+});
 
 const filteredLogs = computed(() => {
   if (!searchKeyword.value.trim()) return rawLogs.value;
@@ -129,13 +194,48 @@ const filteredLogs = computed(() => {
 
 const emptyTip = computed(() => {
   if (filteredLogs.value) return '';
+  if (loadingContainers.value) return '正在读取目标容器列表...';
+  if (!selectedContainer.value) return '当前部署目录未检测到容器，请确认服务已启动后点击刷新';
   if (searchKeyword.value.trim()) {
     return rawLogs.value.trim() ? '没有匹配该关键字的日志，可调整关键字后重试' : '暂无日志或该容器尚未产生输出';
   }
   return '暂无日志或该容器尚未产生输出';
 });
 
+const loadContainers = async () => {
+  const ticket = containerRequests.begin();
+  loadingContainers.value = true;
+  try {
+    const items = isRemote.value
+      ? await getRemoteContainersStatus(
+          props.connection.remoteHost,
+          props.connection.remotePort,
+          props.connection.remoteUser,
+          props.connection.remoteKey || null,
+          props.connection.installDir
+        )
+      : await getContainersStatus();
+    if (!containerRequests.isCurrent(ticket)) return;
+    discoveredContainers.value = (items || []).filter(
+      (item) => item?.name && item.state !== 'not_created'
+    );
+  } catch {
+    if (!containerRequests.isCurrent(ticket)) return;
+    discoveredContainers.value = [];
+  } finally {
+    if (containerRequests.isCurrent(ticket)) loadingContainers.value = false;
+  }
+};
+
 const fetchLogs = async () => {
+  if (!selectedContainer.value) {
+    await loadContainers();
+  }
+  const container = String(selectedContainer.value || '').trim();
+  if (!container) {
+    rawLogs.value = '';
+    return;
+  }
   const ticket = logRequests.begin();
   loading.value = true;
   try {
@@ -145,10 +245,10 @@ const fetchLogs = async () => {
           props.connection.remotePort,
           props.connection.remoteUser,
           props.connection.remoteKey || null,
-          selectedContainer.value,
+          container,
           tailLines.value
         )
-      : await getServiceLogs(selectedContainer.value, tailLines.value);
+      : await getServiceLogs(container, tailLines.value);
     if (!logRequests.isCurrent(ticket)) return;
     rawLogs.value = response;
     await nextTick();
@@ -189,12 +289,14 @@ const copyLogs = async () => {
   }
 };
 
-onMounted(() => {
-  fetchLogs();
+onMounted(async () => {
+  await loadContainers();
+  await fetchLogs();
 });
 
 onScopeDispose(() => {
   logRequests.dispose();
+  containerRequests.dispose();
   if (timer) clearInterval(timer);
 });
 </script>

@@ -8,14 +8,24 @@ export async function listLocalArtifactBundles() {
   return await invokeRead('list_local_artifact_bundles');
 }
 
+export async function listLocalDockerBundles() {
+  return await invokeRead('list_local_docker_bundles');
+}
+
 export async function verifyUsbEntry(mediaDir, entryId) {
   return await invokeDesktop('verify_usb_entry', { mediaDir, entryId });
 }
 
-export async function exportUsbMedia(mediaDir, artifactFiles, imageFiles, onProgress) {
+export async function exportUsbMedia(
+  mediaDir,
+  artifactFiles,
+  imageFiles,
+  onProgress,
+  dockerBundleFiles = []
+) {
   return await invokeWithProgress(
     'export_usb_media',
-    { mediaDir, artifactFiles, imageFiles },
+    { mediaDir, artifactFiles, imageFiles, dockerBundleFiles },
     onProgress
   );
 }

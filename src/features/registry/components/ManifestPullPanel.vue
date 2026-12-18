@@ -146,6 +146,9 @@
 
       <div class="action-row">
         <span class="selection-hint">已选择 {{ selectedNames.length }} / {{ summary ? summary.images.length : 0 }} 个镜像</span>
+        <el-button v-if="!pulling && (results.length || resultLog)" @click="pullDialogVisible = true">
+          查看执行结果
+        </el-button>
         <el-button
           type="primary"
           :loading="pulling"
@@ -158,30 +161,19 @@
       </div>
     </div>
 
-    <div v-if="pulling || progress.length" class="card-surface registry-card">
-      <div class="card-title-bar">
-        <h3>拉取进度</h3>
-        <span class="hint">{{ progressMessage }}</span>
-      </div>
-      <el-progress
-        :percentage="currentPercent"
-        :status="currentPercent >= 100 ? 'success' : undefined"
-        class="progress-bar"
-      />
-      <div class="progress-list">
-        <div v-for="(item, index) in progress" :key="`${index}-${item.message}`" class="progress-row">
-          <span class="progress-percent">{{ item.percent }}%</span>
-          <span class="progress-text">{{ item.message }}</span>
-        </div>
-      </div>
-    </div>
-
-    <div v-if="results.length || resultLog" class="card-surface registry-card">
-      <div class="card-title-bar">
-        <h3>执行结果</h3>
-        <span v-if="results.length" class="hint">共 {{ results.length }} 个镜像</span>
-      </div>
-
+    <TaskProgressDialog
+      v-model:visible="pullDialogVisible"
+      :title="pulling ? '正在拉取镜像' : '执行结果'"
+      width="720px"
+      :running="pulling"
+      :percent="currentPercent"
+      :status="pulling ? '' : results.length ? 'success' : 'exception'"
+      :stage-text="progressMessage"
+      :summary="!pulling && results.length ? `已完成 ${results.length} 个镜像的拉取` : !pulling && resultLog ? '镜像拉取失败' : ''"
+      :summary-type="results.length ? 'success' : 'error'"
+      :progress-rows="progress.slice(-12)"
+      :result-log="resultLog"
+    >
       <el-table v-if="results.length" :data="results" size="small" class="image-table">
         <el-table-column prop="name" label="镜像名称" width="150" />
         <el-table-column label="状态" width="120">
@@ -189,19 +181,17 @@
             <el-tag type="success" size="small">{{ row.message }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="导出文件" min-width="260">
+        <el-table-column label="导出文件" min-width="240">
           <template #default="{ row }">
             <code v-if="row.exported_path">{{ row.exported_path }}</code>
             <span v-else class="muted-text">未导出</span>
           </template>
         </el-table-column>
-        <el-table-column label="大小" width="110">
+        <el-table-column label="大小" width="100">
           <template #default="{ row }">{{ formatSize(row.size_bytes) }}</template>
         </el-table-column>
       </el-table>
-
-      <pre v-if="resultLog" class="output-log">{{ resultLog }}</pre>
-    </div>
+    </TaskProgressDialog>
   </div>
 </template>
 
@@ -210,6 +200,7 @@ import { useDesktopProgress } from '../../../shared/composables/useDesktopProgre
 import { computed, nextTick, onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { DocumentChecked, Download } from '@element-plus/icons-vue';
+import TaskProgressDialog from '../../../shared/components/TaskProgressDialog.vue';
 import { selectLocalPath as open } from '../../../api/tauri.js';
 import RegistrySourceManager from './RegistrySourceManager.vue';
 import {
@@ -243,6 +234,7 @@ const loading = ref(false);
 const pulling = ref(false);
 const registrySourceId = ref('');
 const registrySources = ref([]);
+const pullDialogVisible = ref(false);
 const selectedRegistrySource = computed(() => registrySources.value.find((source) => source.id === registrySourceId.value));
 
 function resetManifest() {
@@ -377,6 +369,7 @@ const startPull = async () => {
   }
 
   pulling.value = true;
+  pullDialogVisible.value = true;
   progress.value = [];
   results.value = [];
   resultLog.value = '';

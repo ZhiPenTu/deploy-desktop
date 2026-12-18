@@ -23,6 +23,11 @@ pub(crate) fn setup_remote_ssh_key_blocking(
         }
         let mut gen_command = Command::new(find_binary("ssh-keygen"));
         crate::core::process::hide_console(&mut gen_command);
+        let comment_user = if user.trim().is_empty() {
+            "deploy-cabin"
+        } else {
+            user.trim()
+        };
         let gen_res = gen_command
             .args([
                 "-t",
@@ -32,7 +37,7 @@ pub(crate) fn setup_remote_ssh_key_blocking(
                 "-f",
                 &target_key,
                 "-C",
-                &format!("deploy-desktop@{}", host),
+                &format!("{}@{}", comment_user, host),
             ])
             .output();
         match gen_res {

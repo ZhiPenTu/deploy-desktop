@@ -6,20 +6,30 @@
           <el-icon><ArrowLeft /></el-icon>
           <span>返回制品源列表</span>
         </el-button>
-        <h2 class="page-title">{{ activeSource ? '制品列表' : '选择制品源' }}</h2>
+        <h2 class="page-title">{{ activeSource ? '制品列表' : '制品与离线包' }}</h2>
         <p class="page-subtitle">
           {{ activeSource
             ? `查看 ${activeSource.name} 的制品、版本号和下载状态`
-            : '选择已配置的制品源，查看可下载的制品及对应版本' }}
+            : '管理已配置的制品源，并查看本机已下载的离线交付包' }}
         </p>
       </div>
       <div class="header-actions">
-        <el-button v-if="activeSource" :loading="refreshingActive" @click="refreshActive">
-          <el-icon><Refresh /></el-icon>
-          <span>刷新版本</span>
-        </el-button>
+        <template v-if="activeSource">
+          <el-button @click="openArtifactFolder">
+            <el-icon><FolderOpened /></el-icon>
+            <span>打开文件夹</span>
+          </el-button>
+          <el-button :loading="refreshingActive" @click="refreshActive">
+            <el-icon><Refresh /></el-icon>
+            <span>刷新版本</span>
+          </el-button>
+        </template>
         <template v-else>
-          <el-button :loading="loading" @click="loadSources">
+          <el-button @click="openArtifactFolder">
+            <el-icon><FolderOpened /></el-icon>
+            <span>打开文件夹</span>
+          </el-button>
+          <el-button :loading="loading || localBundlesLoading" @click="refreshOverview">
             <el-icon><Refresh /></el-icon>
             <span>刷新</span>
           </el-button>
@@ -28,14 +38,94 @@
       </div>
     </div>
 
-    <ArtifactSourceList
-      v-if="!activeSource"
-      :sources="sources"
-      :loading="loading"
-      @open-source="openSource"
-      @refresh="loadSources"
-      @go-settings="goSourceSettings"
-    />
+    <template v-if="!activeSource">
+      <ArtifactSourceList
+        :sources="sources"
+        :loading="loading"
+        @open-source="openSource"
+        @refresh="loadSources"
+        @go-settings="goSourceSettings"
+      />
+
+      <div class="card-surface local-bundles-card">
+        <div class="card-title-bar">
+          <div>
+            <h3>本机离线交付包</h3>
+            <span class="hint">
+              共 {{ localBundles.length }} 个文件 · 合计 {{ formatSize(localBundlesTotalBytes) }}
+            </span>
+          </div>
+          <div v-if="artifactDir" class="dir-meta">
+            <code class="path-text">{{ artifactDir }}</code>
+          </div>
+        </div>
+
+        <el-alert
+          v-if="localBundlesError"
+          :title="localBundlesError"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="local-alert"
+        />
+
+        <el-table
+          v-if="localBundles.length"
+          v-loading="localBundlesLoading"
+          :data="localBundles"
+          row-key="archive"
+          size="small"
+          class="local-table"
+        >
+          <el-table-column label="名称" min-width="130" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span>{{ row.product || row.label }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="version" label="版本" min-width="115" show-overflow-tooltip />
+          <el-table-column label="提交" width="95">
+            <template #default="{ row }">
+              <span v-if="row.commit" class="mono-text">{{ row.commit }}</span>
+              <span v-else class="muted-text">－</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="来源" min-width="85" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span :class="{ 'muted-text': !row.sourceName }">
+                {{ row.sourceName || '本机下载' }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="大小" width="90">
+            <template #default="{ row }">{{ formatSize(row.sizeBytes) }}</template>
+          </el-table-column>
+          <el-table-column label="修改时间" min-width="145">
+            <template #default="{ row }">
+              {{ row.modifiedMs ? formatTimestamp(row.modifiedMs) : '－' }}
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="104" align="right" fixed="right">
+            <template #default="{ row }">
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                :loading="preparingArchive === row.archive"
+                :disabled="Boolean(preparingArchive) && preparingArchive !== row.archive"
+                @click="deployLocalArchive(row)"
+              >
+                用于部署
+              </el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <div v-else-if="!localBundlesLoading && !localBundlesError" class="empty-state">
+          <span class="empty-title">暂无本机离线交付包</span>
+          <span class="empty-hint">点击上方制品源查看并下载版本，或通过「USB 中转」读取交付包。</span>
+        </div>
+      </div>
+    </template>
 
     <template v-else>
       <ArtifactSourceOverview
@@ -97,7 +187,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { ArrowLeft, Refresh } from '@element-plus/icons-vue';
+import { ArrowLeft, FolderOpened, Refresh } from '@element-plus/icons-vue';
 import ArtifactSourceList from '../components/ArtifactSourceList.vue';
 import ArtifactSourceOverview from '../components/ArtifactSourceOverview.vue';
 import ReleaseListPanel from '../components/ReleaseListPanel.vue';
@@ -106,14 +196,19 @@ import ReleaseDownloadDialog from '../components/ReleaseDownloadDialog.vue';
 import {
   deleteLocalBundle,
   downloadArtifact,
+  getImageLibrarySettings,
   listArtifactReleases,
   listCachedArtifactReleases,
   listArtifactSources,
+  listLocalArtifactBundles,
   inspectBundlePlan,
-  openArtifactRunUrl
+  openArtifactRunUrl,
+  openLocalDirectory,
+  prepareLocalArtifactBundle
 } from '../../../api/tauri.js';
 import { reloadProjectState } from '../../connections/state.js';
 import { errorText } from '../../../shared/errors.js';
+import { formatSize, formatTimestamp } from '../../../shared/format.js';
 import {
   artifactSizeText,
   isDownloaded,
@@ -138,6 +233,77 @@ const refreshingActive = ref(false);
 const removingId = ref('');
 const activeSourceId = ref('');
 const releases = ref([]);
+const artifactDir = ref('');
+const localBundles = ref([]);
+const localBundlesLoading = ref(false);
+const localBundlesError = ref('');
+const preparingArchive = ref('');
+
+const localBundlesTotalBytes = computed(() =>
+  localBundles.value.reduce((sum, item) => sum + (Number(item?.sizeBytes) || 0), 0)
+);
+
+async function loadLocalBundles() {
+  localBundlesLoading.value = true;
+  localBundlesError.value = '';
+  try {
+    const [items, settings] = await Promise.all([
+      listLocalArtifactBundles(),
+      getImageLibrarySettings().catch(() => null)
+    ]);
+    localBundles.value = items || [];
+    if (settings?.artifactDir) artifactDir.value = settings.artifactDir;
+  } catch (error) {
+    localBundlesError.value = errorText(error, '读取本机离线交付包失败，请重试。');
+  } finally {
+    localBundlesLoading.value = false;
+  }
+}
+
+async function refreshOverview() {
+  await Promise.all([loadSources(), loadLocalBundles()]);
+}
+
+async function deployLocalArchive(row) {
+  if (!row?.archive || preparingArchive.value) return;
+  preparingArchive.value = row.archive;
+  try {
+    const prepared = await prepareLocalArtifactBundle(row.archive);
+    emit('go-wizard', {
+      dir: prepared.dir,
+      version: prepared.version || row.version,
+      label: row.product || row.label
+    });
+    ElMessage.success('已准备交付包，请在部署向导中确认目标后执行部署');
+  } catch (error) {
+    ElMessage.error(errorText(error));
+  } finally {
+    preparingArchive.value = '';
+  }
+}
+
+async function openArtifactFolder() {
+  let targetDir = activeSource.value?.localCacheDir || artifactDir.value;
+  if (!targetDir) {
+    try {
+      const settings = await getImageLibrarySettings();
+      artifactDir.value = settings?.artifactDir || '';
+      targetDir = artifactDir.value;
+    } catch (error) {
+      ElMessage.error(errorText(error));
+      return;
+    }
+  }
+  if (!targetDir) {
+    ElMessage.warning('暂未检测到制品保存目录');
+    return;
+  }
+  try {
+    await openLocalDirectory(targetDir);
+  } catch (error) {
+    ElMessage.error(errorText(error, '无法打开文件夹，请先下载一次制品后再试。'));
+  }
+}
 const releasesLoading = ref(false);
 const releasesError = ref('');
 const releasePage = ref(0);
@@ -315,6 +481,7 @@ function backToSources() {
   loadingMore.value = false;
   releasePage.value = 0;
   hasMore.value = false;
+  loadLocalBundles();
 }
 
 function switchSource(id) {
@@ -361,7 +528,7 @@ async function removeLocal(row) {
     const result = await deleteLocalBundle(row.id);
     await reloadProjectState();
     ElMessage.success(`已清理本地交付包，释放 ${artifactSizeText(result.freedBytes)}`);
-    await loadSources();
+    await Promise.all([loadSources(), loadLocalBundles()]);
     if (activeSource.value) {
       await loadCachedReleases();
       await loadReleases({ reset: true });
@@ -424,7 +591,7 @@ async function download() {
         item.version === result.version ? { ...item, localArchive: result.archive, localDir: '' } : item
       );
     }
-    await loadSources();
+    await Promise.all([loadSources(), loadLocalBundles()]);
     if (activeSource.value) {
       await loadReleases({ reset: true });
     }
@@ -480,7 +647,7 @@ async function openRunUrl(item) {
   }
 }
 
-onMounted(loadSources);
+onMounted(refreshOverview);
 </script>
 
 <style scoped>
@@ -494,5 +661,44 @@ onMounted(loadSources);
   margin-bottom: 8px;
   padding: 0;
   color: var(--text-secondary);
+}
+
+.local-bundles-card {
+  padding: 18px 20px;
+}
+
+.local-bundles-card .card-title-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.local-bundles-card .card-title-bar h3 {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-main);
+}
+
+.local-bundles-card .hint {
+  display: inline-block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.dir-meta {
+  display: flex;
+  align-items: center;
+}
+
+.local-alert {
+  margin-bottom: 12px;
+}
+
+.local-table {
+  width: 100%;
 }
 </style>

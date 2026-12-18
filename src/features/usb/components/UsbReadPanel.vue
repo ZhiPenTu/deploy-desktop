@@ -4,33 +4,30 @@
       <div class="card-title-bar">
         <div>
           <h3>介质内容</h3>
-          <span class="hint">共 {{ entries.length }} 项，交付包在使用前会解压并完整校验</span>
+          <span class="hint">共 {{ entries.length }} 项，读取前会自动校验文件完整性</span>
         </div>
-        <el-button :loading="loading" :disabled="busy" @click="emit('refresh')">
-          <el-icon><Refresh /></el-icon>
-          <span>刷新介质</span>
-        </el-button>
+        <div class="read-actions">
+          <el-button
+            v-if="importableEntries.length"
+            type="primary"
+            plain
+            :disabled="!desktopAvailable || busy"
+            :loading="batchImporting"
+            @click="importAllOfflineEntries"
+          >
+            一键导入镜像与环境包（{{ importableEntries.length }}）
+          </el-button>
+          <el-button :loading="loading" :disabled="busy" @click="emit('refresh')">
+            <el-icon><Refresh /></el-icon>
+            <span>刷新介质</span>
+          </el-button>
+        </div>
       </div>
-
-      <div v-if="progress" class="read-progress">
-        <el-progress :percentage="progress.percent" :stroke-width="8" :show-text="false" />
-        <span class="progress-text">
-          {{ progress.message }}<template v-if="progress.label">：{{ progress.label }}</template>
-        </span>
-      </div>
-
-      <el-alert
-        v-if="verifiedMessage"
-        :title="verifiedMessage"
-        type="info"
-        :closable="false"
-        show-icon
-      />
 
       <el-table v-if="entries.length" :data="entries" row-key="id" size="small" class="usb-table">
         <el-table-column label="类型" width="90">
           <template #default="{ row }">
-            <el-tag size="small" effect="plain" :type="row.kind === 'artifact' ? 'primary' : 'info'">
+            <el-tag size="small" effect="plain" :type="kindTagType(row.kind)">
               {{ kindLabel(row.kind) }}
             </el-tag>
           </template>
@@ -38,7 +35,7 @@
         <el-table-column label="名称" min-width="240">
           <template #default="{ row }">
             <div class="name-cell">
-              <span>{{ row.displayName || row.label }}</span>
+              <span>{{ entryName(row) }}</span>
               <code v-for="image in row.images" :key="image" class="ref-line">{{ image }}</code>
             </div>
           </template>
@@ -78,6 +75,17 @@
               用于部署
             </el-button>
             <el-button
+              v-else-if="row.kind === 'docker'"
+              size="small"
+              type="primary"
+              plain
+              :disabled="!desktopAvailable || !row.present || busy"
+              :loading="importingId === row.id"
+              @click="importImage(row)"
+            >
+              复制到环境包目录
+            </el-button>
+            <el-button
               v-else
               size="small"
               type="primary"
@@ -86,7 +94,7 @@
               :loading="importingId === row.id"
               @click="importImage(row)"
             >
-              复制到离线目录
+              复制到镜像目录
             </el-button>
           </template>
         </el-table-column>
@@ -99,15 +107,29 @@
     </div>
 
     <div class="read-tip">
-      <span>交付包会解压到本机并进入部署向导；镜像包会复制到设置的离线包目录，可在「镜像与离线包」中导入 Docker。</span>
+      <span>交付包会解压到本机并进入部署向导；镜像包会复制到离线镜像包目录；Docker 环境离线包会复制到环境包目录，可直接用于离线安装。</span>
     </div>
+
+    <TaskProgressDialog
+      v-model:visible="readDialogVisible"
+      :title="busy ? '正在处理介质文件' : '执行结果'"
+      :running="busy"
+      :percent="progress?.percent ?? (busy ? 0 : 100)"
+      :status="readDialogStatus"
+      :stage-text="readStageText"
+      :summary="busy ? '' : verifiedMessage"
+      :summary-type="readSummaryType"
+      :result-log="readFailureLog"
+      log-title="失败详情"
+    />
   </div>
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { Refresh } from '@element-plus/icons-vue';
+import TaskProgressDialog from '../../../shared/components/TaskProgressDialog.vue';
 import {
   importUsbImage,
   prepareLocalArtifactBundle,
@@ -128,15 +150,53 @@ const emit = defineEmits(['refresh', 'deploy', 'imported', 'busy-change']);
 
 const deployingId = ref('');
 const importingId = ref('');
+const batchImporting = ref(false);
+const readDialogVisible = ref(false);
+const readSummaryType = ref('info');
+const readFailureLog = ref('');
 const progress = ref(null);
 const verifiedMessage = ref('');
+let disposed = false;
 
-const busy = computed(() => Boolean(deployingId.value || importingId.value));
+onBeforeUnmount(() => {
+  disposed = true;
+});
+
+const readStageText = computed(() => {
+  if (!progress.value) return '';
+  return progress.value.label
+    ? `${progress.value.message}：${progress.value.label}`
+    : progress.value.message;
+});
+const readDialogStatus = computed(() => {
+  if (busy.value) return '';
+  if (readSummaryType.value === 'error') return 'exception';
+  if (readSummaryType.value === 'warning') return 'warning';
+  return 'success';
+});
+
+const importableEntries = computed(() =>
+  props.entries.filter((entry) => entry.present && (entry.kind === 'image' || entry.kind === 'docker'))
+);
+const busy = computed(() => Boolean(deployingId.value || importingId.value || batchImporting.value));
 
 watch(busy, (value) => emit('busy-change', value), { flush: 'sync' });
 
 function kindLabel(kind) {
-  return kind === 'artifact' ? '交付包' : '镜像包';
+  if (kind === 'artifact') return '交付包';
+  if (kind === 'docker') return '环境包';
+  return '镜像包';
+}
+
+function kindTagType(kind) {
+  if (kind === 'artifact') return 'primary';
+  if (kind === 'docker') return 'success';
+  return 'info';
+}
+
+function entryName(row) {
+  if (row?.kind === 'artifact') return row.product || row.label;
+  return row?.displayName || row?.label || '';
 }
 
 function formatTime(value) {
@@ -148,29 +208,37 @@ function formatTime(value) {
 async function deploy(row) {
   if (busy.value) return;
   deployingId.value = row.id;
-  progress.value = { percent: 0, message: '正在校验交付包', label: row.label };
+  readDialogVisible.value = true;
+  readSummaryType.value = 'info';
+  readFailureLog.value = '';
+  const name = entryName(row);
+  progress.value = { percent: 0, message: '正在校验交付包', label: name };
   verifiedMessage.value = '';
   try {
     const check = await verifyUsbEntry(props.mediaDir, row.id);
     if (!check.valid) {
+      readSummaryType.value = 'error';
       verifiedMessage.value = check.message;
       ElMessage.error(check.message);
       return;
     }
     if (!check.filePath) throw new Error('找不到所选交付包，请刷新介质后重新选择。');
-    progress.value = { percent: 40, message: '正在解压交付包', label: row.label };
+    progress.value = { percent: 40, message: '正在解压交付包', label: name };
     const bundle = await prepareLocalArtifactBundle(check.filePath);
     if (row.version && bundle.version !== row.version) {
       throw new Error('交付包版本已变化，请刷新介质后重新选择。');
     }
-    progress.value = { percent: 100, message: '已准备交付包', label: row.label };
+    progress.value = { percent: 100, message: '已准备交付包', label: name };
+    readDialogVisible.value = false;
     emit('deploy', {
       dir: bundle.dir,
       version: bundle.version || row.version,
-      label: row.displayName || row.label
+      label: name
     });
   } catch (deployError) {
-    ElMessage.error(errorText(deployError));
+    readSummaryType.value = 'error';
+    verifiedMessage.value = errorText(deployError);
+    ElMessage.error(verifiedMessage.value);
   } finally {
     deployingId.value = '';
     progress.value = null;
@@ -180,24 +248,90 @@ async function deploy(row) {
 async function importImage(row) {
   if (busy.value) return;
   importingId.value = row.id;
-  progress.value = { percent: 0, message: '正在校验镜像包', label: row.label };
+  readDialogVisible.value = true;
+  readSummaryType.value = 'info';
+  readFailureLog.value = '';
+  const kindText = row.kind === 'docker' ? '环境包' : '镜像包';
+  progress.value = { percent: 0, message: `正在校验${kindText}`, label: row.label };
   verifiedMessage.value = '';
   try {
     const result = await importUsbImage(props.mediaDir, row.id, (payload) => {
       progress.value = {
         percent: Number(payload?.percent) || 0,
-        message: payload?.message || '正在复制镜像包',
+        message: payload?.message || `正在复制${kindText}`,
         label: row.label
       };
     });
+    readSummaryType.value = 'success';
     verifiedMessage.value = `${result.message}：${result.path}`;
     emit('imported');
     ElMessage.success(result.message);
   } catch (importError) {
-    ElMessage.error(errorText(importError));
+    readSummaryType.value = 'error';
+    verifiedMessage.value = errorText(importError);
+    ElMessage.error(verifiedMessage.value);
   } finally {
     importingId.value = '';
     progress.value = null;
+  }
+}
+
+async function importAllOfflineEntries() {
+  if (busy.value || !importableEntries.value.length) return;
+  const targets = [...importableEntries.value];
+  batchImporting.value = true;
+  readDialogVisible.value = true;
+  readSummaryType.value = 'info';
+  readFailureLog.value = '';
+  verifiedMessage.value = '';
+  let succeeded = 0;
+  let failed = 0;
+  const errors = [];
+  try {
+    for (let index = 0; index < targets.length; index += 1) {
+      if (disposed) break;
+      const row = targets[index];
+      importingId.value = row.id;
+      const basePercent = Math.round((index / targets.length) * 100);
+      progress.value = {
+        percent: basePercent,
+        message: `正在导入（${index + 1} / ${targets.length}）`,
+        label: row.displayName || row.label
+      };
+      try {
+        await importUsbImage(props.mediaDir, row.id, (payload) => {
+          if (disposed) return;
+          const itemPercent = Number(payload?.percent) || 0;
+          progress.value = {
+            percent: Math.min(99, Math.round(((index + itemPercent / 100) / targets.length) * 100)),
+            message: `${payload?.message || '正在复制'}（${index + 1} / ${targets.length}）`,
+            label: row.displayName || row.label
+          };
+        });
+        succeeded += 1;
+      } catch (importError) {
+        failed += 1;
+        errors.push(`${row.displayName || row.label}：${errorText(importError)}`);
+      }
+    }
+    if (disposed) return;
+    if (succeeded > 0) emit('imported');
+    if (failed === 0) {
+      readSummaryType.value = 'success';
+      verifiedMessage.value = `已将 ${succeeded} 个离线包导入本机目录。`;
+      ElMessage.success(`已导入 ${succeeded} 个离线包`);
+    } else {
+      readSummaryType.value = succeeded > 0 ? 'warning' : 'error';
+      verifiedMessage.value = `已导入 ${succeeded} 个，失败 ${failed} 个`;
+      readFailureLog.value = errors.join('\n');
+      ElMessage.warning(`已导入 ${succeeded} 个，${failed} 个未能完成`);
+    }
+  } finally {
+    if (!disposed) {
+      importingId.value = '';
+      batchImporting.value = false;
+      progress.value = null;
+    }
   }
 }
 </script>
@@ -211,6 +345,17 @@ async function importImage(row) {
 
 .usb-card {
   padding: 18px 20px;
+}
+
+.read-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.read-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
 .usb-table {

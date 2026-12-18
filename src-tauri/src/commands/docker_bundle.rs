@@ -140,14 +140,90 @@ fn arch_entries(bundle_dir: &Path, online: bool) -> (Vec<DockerBundleArch>, Vec<
     (entries, warnings)
 }
 
+pub(crate) fn compose_version_plain() -> &'static str {
+    COMPOSE_VERSION.trim_start_matches('v')
+}
+
+pub(crate) fn bundle_file_name(arch: &str, version: &str) -> String {
+    format!(
+        "docker-bundle-{arch}-{version}-compose-{}.tgz",
+        compose_version_plain()
+    )
+}
+
+/// 解析离线包文件名，兼容新版 `docker-bundle-<arch>-<engine>-compose-<compose>.tgz`
+/// 与旧版 `docker-bundle-<arch>-<engine>.tgz`（支持 `.tar.gz` 及大小写后缀）。
+pub(crate) fn parse_bundle_file_name(file_name: &str) -> Option<(String, String, Option<String>)> {
+    let lower = file_name.to_ascii_lowercase();
+    let suffix_len = if lower.ends_with(".tar.gz") {
+        ".tar.gz".len()
+    } else if lower.ends_with(".tgz") {
+        ".tgz".len()
+    } else {
+        return None;
+    };
+    let without_ext = &file_name[..file_name.len().saturating_sub(suffix_len)];
+    let rest = without_ext.strip_prefix("docker-bundle-")?;
+    let (arch, ver_part) = rest.split_once('-')?;
+    if arch.is_empty() || ver_part.is_empty() {
+        return None;
+    }
+    if let Some((engine_ver, compose_ver)) = ver_part.split_once("-compose-") {
+        if !engine_ver.is_empty() && !compose_ver.is_empty() {
+            return Some((
+                arch.to_string(),
+                engine_ver.to_string(),
+                Some(compose_ver.trim_start_matches('v').to_string()),
+            ));
+        }
+    }
+    Some((arch.to_string(), ver_part.to_string(), None))
+}
+
+/// 在目录中查找已完整下载的对应架构与版本的离线包（优先新命名，兼容旧命名与不同 Compose 版本）。
+pub(crate) fn find_existing_bundle_path(
+    bundle_dir: &Path,
+    arch: &str,
+    version: &str,
+) -> Option<PathBuf> {
+    let preferred = bundle_dir.join(bundle_file_name(arch, version));
+    if bundle_archive_is_complete(&preferred) {
+        return Some(preferred);
+    }
+    let legacy = bundle_dir.join(format!("docker-bundle-{arch}-{version}.tgz"));
+    if bundle_archive_is_complete(&legacy) {
+        return Some(legacy);
+    }
+    let entries = fs::read_dir(bundle_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some((parsed_arch, parsed_version, _)) = parse_bundle_file_name(&name) {
+            if parsed_arch == arch && parsed_version == version && bundle_archive_is_complete(&path)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 fn bundle_entry(bundle_dir: &Path, arch: &str, label: &str, version: &str) -> DockerBundleArch {
-    let candidate = bundle_dir.join(format!("docker-bundle-{arch}-{version}.tgz"));
-    let cached = bundle_archive_is_complete(&candidate).then_some(candidate);
+    let cached = find_existing_bundle_path(bundle_dir, arch, version);
+    let compose_version = cached
+        .as_deref()
+        .and_then(|path| path.file_name().and_then(|name| name.to_str()))
+        .and_then(parse_bundle_file_name)
+        .and_then(|(_, _, cv)| cv)
+        .unwrap_or_else(|| compose_version_plain().to_string());
     DockerBundleArch {
         arch: arch.to_string(),
         label: label.to_string(),
         version: version.to_string(),
-        compose_version: COMPOSE_VERSION.trim_start_matches('v').to_string(),
+        compose_version,
         engine_file: format!("docker-{version}.tgz"),
         compose_file: "docker-compose".to_string(),
         size_bytes: cached
@@ -201,7 +277,6 @@ fn linux_index_versions(arch: &str) -> Result<Vec<String>, String> {
 }
 
 fn cached_versions(bundle_dir: &Path, arch: &str) -> Vec<String> {
-    let prefix = format!("docker-bundle-{arch}-");
     let Ok(entries) = fs::read_dir(bundle_dir) else {
         return Vec::new();
     };
@@ -209,8 +284,8 @@ fn cached_versions(bundle_dir: &Path, arch: &str) -> Vec<String> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            let version = name.strip_prefix(&prefix)?.strip_suffix(".tgz")?;
-            is_valid_version(version).then(|| version.to_string())
+            let (parsed_arch, version, _) = parse_bundle_file_name(&name)?;
+            (parsed_arch == arch && is_valid_version(&version)).then_some(version)
         })
         .collect()
 }
@@ -239,7 +314,7 @@ pub(crate) fn bundle_cache_dir() -> Result<PathBuf, String> {
 
 #[cfg(test)]
 pub(crate) fn bundle_cache_path(arch: &str, version: &str) -> Result<PathBuf, String> {
-    Ok(bundle_cache_dir()?.join(format!("docker-bundle-{arch}-{version}.tgz")))
+    Ok(bundle_cache_dir()?.join(bundle_file_name(arch, version)))
 }
 
 /// 与离线镜像包统一存放的 Docker 环境离线包目录，并自动迁移旧缓存目录中的完整文件。
@@ -254,7 +329,7 @@ pub(crate) fn bundle_cache_path_for_app(
     arch: &str,
     version: &str,
 ) -> Result<PathBuf, String> {
-    Ok(bundle_cache_dir_for_app(app)?.join(format!("docker-bundle-{arch}-{version}.tgz")))
+    Ok(bundle_cache_dir_for_app(app)?.join(bundle_file_name(arch, version)))
 }
 
 fn migrate_legacy_bundles(target_dir: &Path) {
@@ -558,13 +633,13 @@ pub(crate) fn download_docker_bundle_blocking(
         fs::write(staging.join("manifest.json"), manifest)
             .map_err(|error| format!("无法写入清单文件：{error}"))?;
 
-        // 目标可以是 .tgz 文件，也可以是目录；目录下统一生成 docker-bundle-<arch>-<version>.tgz。
+        // 目标可以是 .tgz 文件，也可以是目录；目录下统一生成含 Compose 版本号的离线包文件名。
         let archive_path = if target.is_dir()
             || matches!(
                 target.extension().and_then(|ext| ext.to_str()),
                 None | Some("tar")
             ) {
-            target.join(format!("docker-bundle-{arch}-{version}.tgz"))
+            target.join(bundle_file_name(&arch, &version))
         } else {
             target.clone()
         };
@@ -809,7 +884,23 @@ mod tests {
     #[test]
     fn cache_path_uses_arch_and_version_file_name() {
         let path = bundle_cache_path("aarch64", "27.5.1").unwrap();
-        assert!(path.ends_with("docker-bundles/docker-bundle-aarch64-27.5.1.tgz"));
+        assert!(path.ends_with(format!(
+            "docker-bundles/docker-bundle-aarch64-27.5.1-compose-{}.tgz",
+            compose_version_plain()
+        )));
+
+        assert_eq!(
+            parse_bundle_file_name("docker-bundle-aarch64-29.10.2-compose-2.24.7.tgz"),
+            Some((
+                "aarch64".to_string(),
+                "29.10.2".to_string(),
+                Some("2.24.7".to_string())
+            ))
+        );
+        assert_eq!(
+            parse_bundle_file_name("docker-bundle-x86_64-24.0.9.tgz"),
+            Some(("x86_64".to_string(), "24.0.9".to_string(), None))
+        );
     }
 
     #[test]

@@ -15,7 +15,8 @@ export function createDeploymentContext({
   label,
   imageDir = '',
   allowProjectSwitch = false,
-  expectedPreviousProject = ''
+  expectedPreviousProject = '',
+  backupDatabase = true
 }) {
   if (!validInstallDir(connection.installDir, remote)) throw new Error('请填写有效的部署目录，不能使用根目录或上级路径。');
   if (remote && (!connection.remoteHost?.trim() || !connection.remoteUser?.trim())) {
@@ -36,6 +37,7 @@ export function createDeploymentContext({
     imageDir,
     allowProjectSwitch,
     expectedPreviousProject,
+    backupDatabase: backupDatabase !== false,
     version: bundle.version,
     label
   });

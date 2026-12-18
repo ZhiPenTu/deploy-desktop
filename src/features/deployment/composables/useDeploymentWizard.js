@@ -199,6 +199,7 @@ export function useDeploymentWizard(config, emit) {
     preflighting = ref(false),
     preflightPassed = ref(false),
     preflightMessage = ref(''),
+    backupDatabase = ref(true),
     phase = ref(''),
     operationError = ref(''),
     diagnostics = ref(''),
@@ -223,6 +224,7 @@ export function useDeploymentWizard(config, emit) {
     envData,
     envError,
     checkingEnv,
+    fixingDockerPermission,
     autoInstalling,
     autoInstallMessage,
     autoInstallPercent,
@@ -241,6 +243,7 @@ export function useDeploymentWizard(config, emit) {
     selectBundleArch,
     environmentReady,
     checkEnvironment,
+    fixDockerPermission,
     autoInstallDocker,
     predownloadDocker
   } = environment;
@@ -250,6 +253,7 @@ export function useDeploymentWizard(config, emit) {
       testingSsh.value ||
       settingKey.value ||
       checkingEnv.value ||
+      fixingDockerPermission.value ||
       autoInstalling.value ||
       predownloading.value ||
       artifactBusy.value ||
@@ -395,7 +399,13 @@ export function useDeploymentWizard(config, emit) {
     envData.value = null;
     envError.value = '';
     hostAccess.reset();
+    backupDatabase.value = true;
     if (activeStep.value > 0) activeStep.value = 0;
+  });
+
+  watch(backupDatabase, () => {
+    preflightPassed.value = false;
+    preflightMessage.value = '';
   });
 
   function artifactChosen(value) {
@@ -922,7 +932,9 @@ export function useDeploymentWizard(config, emit) {
     const action = projectChange.value ? '切换版本并部署' : '完整版本部署';
     const serviceCount = bundlePlan.value?.services?.length || review.value?.services?.length || 0;
     const volumeNames = (bundlePlan.value?.dataVolumes || []).map((volume) => volume.name);
-    const scope = `部署全部 ${serviceCount} 个服务，停止全部服务后冷备数据库数据并启动新版本；保留的数据卷：${volumeNames.join('、') || '无'}；失败时自动恢复上一版本`;
+    const scope = context.backupDatabase
+      ? `部署全部 ${serviceCount} 个服务，停止全部服务后冷备数据库数据并启动新版本；保留的数据卷：${volumeNames.join('、') || '无'}；失败时自动恢复上一版本`
+      : `部署全部 ${serviceCount} 个服务，停止全部服务后直接启动新版本（不备份数据库）；保留的数据卷：${volumeNames.join('、') || '无'}；失败时仅恢复部署文件并重启上一版本，数据库数据不会回滚`;
     const switchNotice = projectChange.value
       ? `检测到 Compose 项目将从 ${projectChange.value.previousName} 切换为 ${projectChange.value.name}。新版本使用自己的数据卷；新项目数据卷不存在时会从空白数据库开始。旧项目数据卷会保留，但不会自动迁移。`
       : '';
@@ -932,7 +944,9 @@ export function useDeploymentWizard(config, emit) {
         await ElMessageBox.confirm(
           `目标：${context.label}；目录：${context.installDir}；版本：${
             context.version || '未标记'
-          }。${switchNotice}${scope}。部署期间业务会短暂停机，失败恢复期间的新写入会撤回。是否继续？`,
+          }。${switchNotice}${scope}。部署期间业务会短暂停机${
+            context.backupDatabase ? '，失败恢复期间的新写入会撤回' : ''
+          }。是否继续？`,
           `确认${action}`,
           {
             type: 'warning',
@@ -978,7 +992,9 @@ export function useDeploymentWizard(config, emit) {
             : response.recoveryFailed
             ? `自动恢复未完成，备份与事务现场已保留。${reason}`
             : response.status?.hadDeployment
-            ? `已恢复部署文件与数据库数据，但未能自动启动上一版本。${reason}`
+            ? context.backupDatabase
+              ? `已恢复部署文件与数据库数据，但未能自动启动上一版本。${reason}`
+              : `已恢复部署文件，但未能自动启动上一版本（本次未备份数据库）。${reason}`
             : reason
         };
         operationError.value = '';
@@ -1116,11 +1132,12 @@ export function useDeploymentWizard(config, emit) {
       remote: isRemote.value,
       bundle: preparedBundle.value,
       label: targetLabel.value,
-      imageDir: imageMediaDir.value
+      imageDir: imageMediaDir.value,
+      backupDatabase: backupDatabase.value
     });
   }
 
   const { progressStep, progressPercent, progressMessage, elapsedText } = executionFeedback;
 
-  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, autoInstalling, autoInstallMessage, autoInstallPercent, autoInstallSteps, autoInstallError, predownloading, predownloadMessage, predownloadPercent, predownloadError, bundleOptions, bundleArch, bundleVersion, bundleSelection, bundleOptionsLoading, bundleOptionsError, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, offlinePackages, offlineDir, offlineError, loadingOfflinePackages, localImages, localImagesError, loadingLocalImages, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, autoInstallDocker, predownloadDocker, selectBundleArch, nextStep, previousStep, loadReview, switchInstallDir, loadOfflinePackages, loadLocalImages, importOfflinePackages, importLocalImages, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
+  return { steps, activeStep, selectedHost, isRemote, targetLabel, hostReady, testingSsh, settingKey, sshMessage, sshOk, envData, envError, checkingEnv, fixingDockerPermission, autoInstalling, autoInstallMessage, autoInstallPercent, autoInstallSteps, autoInstallError, predownloading, predownloadMessage, predownloadPercent, predownloadError, bundleOptions, bundleArch, bundleVersion, bundleSelection, bundleOptionsLoading, bundleOptionsError, artifactPicker, candidate, preparedBundle, artifactBusy, review, reviewError, checkingReview, reviewTab, offlinePackages, offlineDir, offlineError, loadingOfflinePackages, localImages, localImagesError, loadingLocalImages, imageMediaDir, imageSource, imagePullGroups, imagePending, imagePullable, pendingDigestImages, imageCounts, imageBlockedCount, imageNextBlockedReason, imageRegistryLoadError, imagePhase, imageProgress, imageDiagnostics, imageResult, importingImages, bundlePlan, transaction, recoveringTransaction, executing, preflighting, preflightPassed, preflightMessage, backupDatabase, projectChange, phase, operationError, diagnostics, result, busy, environmentReady, canExecute, artifactSelectionIssue, artifactChosen, artifactPrepared, testConnection, setupAccess, checkEnvironment, fixDockerPermission, autoInstallDocker, predownloadDocker, selectBundleArch, nextStep, previousStep, loadReview, switchInstallDir, loadOfflinePackages, loadLocalImages, importOfflinePackages, importLocalImages, pickImageDirectory, prepareImages, setImagePullSelection, runPreflight, executeDeployment, restorePreviousVersion, progressStep, progressPercent, progressMessage, elapsedText };
 }

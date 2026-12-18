@@ -77,6 +77,7 @@
           v-else-if="currentTab === 'usb'"
           @go-wizard="openWizardWithBundle"
           @go-images="navigateTab('images')"
+          @go-packages="navigateTab('packages')"
         />
 
         <McpService v-else-if="currentTab === 'mcp'" />

@@ -9,6 +9,7 @@
       <span class="dir-label">保存目录</span>
       <code class="path-text">{{ directory }}</code>
       <el-button size="small" @click="emit('edit-directory')">修改目录</el-button>
+      <el-button size="small" :disabled="!rawDirectory" @click="openFolder">打开文件夹</el-button>
     </div>
 
     <div class="selection-row">
@@ -95,7 +96,10 @@
 
 <script setup>
 import { computed, ref } from 'vue';
+import { ElMessage } from 'element-plus';
 import { Files, Refresh } from '@element-plus/icons-vue';
+import { openLocalDirectory } from '../../../api/tauri.js';
+import { errorText } from '../../../shared/errors.js';
 import { formatSize, formatTimestamp } from '../../../shared/format.js';
 
 const props = defineProps({
@@ -123,8 +127,18 @@ const emit = defineEmits([
 
 const tableRef = ref(null);
 
+async function openFolder() {
+  if (!rawDirectory.value) return;
+  try {
+    await openLocalDirectory(rawDirectory.value);
+  } catch (error) {
+    ElMessage.error(errorText(error, '无法打开文件夹，请确认目录已创建。'));
+  }
+}
+
 const files = computed(() => props.scan?.files || []);
-const directory = computed(() => props.scan?.offlineDir || props.configuredDir || '未配置');
+const rawDirectory = computed(() => String(props.scan?.offlineDir || props.configuredDir || '').trim());
+const directory = computed(() => rawDirectory.value || '未配置');
 const summary = computed(() => {
   if (!props.scan) {
     return props.loading ? '正在读取' : '未读取';

@@ -38,6 +38,7 @@ export {
 
 export {
   openSshTerminal,
+  fixLocalDockerPermission,
   installOfflineDockerEngine,
   installRemoteDockerEngine,
   installDockerEngineAuto,
@@ -150,6 +151,7 @@ export {
 export {
   scanUsbMedia,
   listLocalArtifactBundles,
+  listLocalDockerBundles,
   verifyUsbEntry,
   exportUsbMedia,
   importUsbImage

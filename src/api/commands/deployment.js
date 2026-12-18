@@ -4,6 +4,10 @@ export async function openSshTerminal(host, port, user, keyPath) {
   return await invokeDesktop("open_ssh_terminal", { host, port, user, keyPath });
 }
 
+export async function fixLocalDockerPermission(sudoPassword = null) {
+  return await invokeDesktop("fix_local_docker_permission", { sudoPassword });
+}
+
 export async function installOfflineDockerEngine(bundleDir) {
   return await invokeDesktop("install_offline_docker_engine", { bundleDir });
 }
@@ -22,7 +26,8 @@ export async function installDockerEngineAuto(target = {}, onProgress) {
       keyPath: target.keyPath || null,
       mediaDir: target.mediaDir || null,
       arch: target.arch || null,
-      engineVersion: target.engineVersion || null
+      engineVersion: target.engineVersion || null,
+      sudoPassword: target.sudoPassword || null
     },
     onProgress
   );
@@ -240,14 +245,16 @@ export async function deployLocalVersion(
   installDir,
   dryRun = false,
   allowProjectSwitch = false,
-  expectedPreviousProject = ''
+  expectedPreviousProject = '',
+  backupDatabase = true
 ) {
   return await invokeDesktop('deploy_local_version', {
     bundleDir,
     installDir,
     dryRun,
     allowProjectSwitch,
-    expectedPreviousProject
+    expectedPreviousProject,
+    backupDatabase
   });
 }
 
@@ -260,7 +267,8 @@ export async function deployRemoteVersion(
   installDir,
   dryRun = false,
   allowProjectSwitch = false,
-  expectedPreviousProject = ''
+  expectedPreviousProject = '',
+  backupDatabase = true
 ) {
   return await invokeDesktop('deploy_remote_version', {
     host,
@@ -271,7 +279,8 @@ export async function deployRemoteVersion(
     installDir,
     dryRun,
     allowProjectSwitch,
-    expectedPreviousProject
+    expectedPreviousProject,
+    backupDatabase
   });
 }
 

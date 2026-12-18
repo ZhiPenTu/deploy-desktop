@@ -71,7 +71,7 @@ export const mcpCategories = [
     ]
   },
   {
-    id: 'artifacts', title: '制品中心', description: '管理制品源与版本，下载并校验交付包',
+    id: 'artifacts', title: '制品与离线包', description: '管理制品源与版本，下载并校验交付包',
     tools: [
       { id: 'deploy_artifact_source_list', title: '查看制品源', description: '查看云效流水线与直接下载源，令牌内容不会显示。', access: 'read' },
       { id: 'deploy_artifact_source_save', title: '保存制品源', description: '新增或更新制品源；令牌只保存到本机受保护配置。', access: 'write' },

@@ -67,6 +67,9 @@ fn friendly_install_error(message: String) -> String {
         || lower.contains("os error 1")
         || lower.contains("os error 13")
     {
+        #[cfg(target_os = "linux")]
+        return "当前应用安装在系统目录，普通账户无法直接覆盖更新。请下载新版安装包并使用管理员权限安装。".to_string();
+        #[cfg(not(target_os = "linux"))]
         return "没有权限替换当前应用。请将应用移动到“应用程序”文件夹，或允许当前用户修改该应用后重试。".to_string();
     }
     if lower.contains("cross-device link") || lower.contains("os error 18") {

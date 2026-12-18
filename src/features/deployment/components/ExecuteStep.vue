@@ -53,19 +53,37 @@
       </div>
       <div class="summary-item">
         <span class="summary-label">停机</span>
-        <strong>短暂停机，按数据量估算备份与恢复耗时</strong>
+        <strong>{{ backupDatabase ? '短暂停机，按数据量估算备份与恢复耗时' : '短暂停机，仅替换文件并重启服务' }}</strong>
       </div>
       <div class="summary-item">
         <span class="summary-label">失败处理</span>
-        <strong>自动恢复上一版本</strong>
+        <strong>{{ backupDatabase ? '自动恢复上一版本' : '恢复部署文件，保留当前数据' }}</strong>
       </div>
       <div class="summary-item">
         <span class="summary-label">备份空间</span>
-        <strong>{{ backupEstimate }}</strong>
+        <strong>{{ backupDatabase ? backupEstimate : '不备份数据库' }}</strong>
       </div>
     </div>
 
     <el-form label-width="110px" class="deployment-detail" @submit.prevent>
+      <el-form-item label="数据库备份">
+        <div class="backup-option">
+          <el-switch
+            :model-value="backupDatabase"
+            :disabled="locked"
+            active-text="部署前备份数据库"
+            inactive-text="跳过数据库备份"
+            @update:model-value="(value) => emit('update:backup-database', Boolean(value))"
+          />
+          <span class="field-hint">
+            {{
+              backupDatabase
+                ? '推荐开启：部署前会冷备数据库卷，失败时自动恢复部署前的数据。'
+                : '关闭后将跳过数据库冷备以缩短停机时间；部署失败时仅恢复部署文件，数据库写入不会自动回滚。'
+            }}
+          </span>
+        </div>
+      </el-form-item>
       <el-form-item label="受影响服务">
         <div class="tag-row">
           <el-tag v-for="service in services" :key="service.key" type="info">
@@ -89,8 +107,12 @@
       </el-form-item>
     </el-form>
     <el-alert
-      title="部署失败时会停止新版本、恢复部署前的受管文件与数据库数据，并重新启动上一版本。其他数据卷原样保留。失败期间的新写入会一并撤回。"
-      type="info"
+      :title="
+        backupDatabase
+          ? '部署失败时会停止新版本、恢复部署前的受管文件与数据库数据，并重新启动上一版本。其他数据卷原样保留。失败期间的新写入会一并撤回。'
+          : '当前已选择跳过数据库备份：部署失败时会停止新版本、恢复部署前的受管文件并重新启动上一版本，但数据库数据不会自动回滚。'
+      "
+      :type="backupDatabase ? 'info' : 'warning'"
       :closable="false"
       show-icon
     />
@@ -112,73 +134,15 @@
       show-icon
       class="spaced"
     />
-    <div v-if="executing || phase" class="execution-status" role="status" aria-live="polite">
-      <el-icon v-if="executing" class="is-loading">
-        <Loading />
-      </el-icon>
-      {{ phase }}
-    </div>
-    <div v-if="executing" class="execution-progress">
-      <el-progress :percentage="progressPercent" :stroke-width="8" />
-      <p class="field-hint">
-        当前步骤：{{ progressStep || '准备执行' }}
-        <template v-if="progressMessage"> · {{ progressMessage }}</template>
-        · 已用时 {{ elapsedText }}
-      </p>
-      <p class="field-hint">
-        数据库备份与恢复可能持续较长时间，请保持页面打开。连接中断不会终止目标机上的部署事务。
-      </p>
-    </div>
-    <div v-if="result" class="execution-result">
-      <el-alert
-        :title="resultTitle"
-        :description="result.message"
-        :type="resultTone"
-        :closable="false"
-        show-icon
-      />
-      <p v-if="result.snapshotDir && !result.success" class="field-hint">
-        事务快照：{{ result.snapshotDir }}
-      </p>
-      <el-button
-        v-if="result.success"
-        type="primary"
-        plain
-        @click="emit('go-dashboard')"
-      >
-        查看集群监控
-      </el-button>
-      <el-button
-        v-if="transactionBlocked && !transactionNeedsManual"
-        type="primary"
-        :loading="recoveringTransaction"
-        @click="emit('recover')"
-      >
-        恢复上一版本
-      </el-button>
-    </div>
-    <el-collapse v-if="diagnostics" class="optional-panel">
-      <el-collapse-item title="执行详情" name="details">
-        <pre class="terminal-log">{{ diagnostics }}</pre>
-      </el-collapse-item>
-    </el-collapse>
-    <el-alert
-      v-if="transactionNeedsManual || result?.recoveryFailed"
-      title="请联系工程师完成人工恢复"
-      type="error"
-      :closable="false"
-      show-icon
-    >
-      <p>请提供事务编号、快照路径和执行详情，保留全部备份，不要清空数据或再次部署。</p>
-      <ol>
-        <li>确认目标服务均已停止，核对文件与数据库备份的完整性。</li>
-        <li>按快照清单恢复部署文件，再按数据库卷清单恢复部署前的数据。</li>
-        <li>使用上一版本的配置与镜像启动服务，检查健康状态及网页访问后再恢复业务。</li>
-      </ol>
-    </el-alert>
     <div class="step-footer">
       <el-button :disabled="busy" @click="emit('previous')"> 上一步 </el-button>
       <div class="input-row wrap">
+        <el-button
+          v-if="!executing && (result || diagnostics)"
+          @click="deployDialogVisible = true"
+        >
+          查看执行结果
+        </el-button>
         <el-button
           v-if="transactionBlocked && !transactionNeedsManual"
           type="warning"
@@ -201,12 +165,64 @@
       </div>
     </div>
     <p class="field-hint footer-hint">开始部署前会自动完成只读预检；预检不通过时不会停止服务或写入文件。</p>
+
+    <TaskProgressDialog
+      v-model:visible="deployDialogVisible"
+      :title="executing ? '正在部署完整版本' : resultTitle"
+      width="700px"
+      :running="executing"
+      :percent="executing ? progressPercent : result?.success ? 100 : progressPercent"
+      :status="deployDialogStatus"
+      :stage-text="deployStageText"
+      :summary="executing ? '' : result ? resultTitle : operationError"
+      :summary-description="executing ? '' : result?.message || ''"
+      :summary-type="result ? resultTone : operationError ? 'error' : 'info'"
+      :result-log="diagnostics"
+      log-title="执行详情"
+    >
+      <p v-if="executing" class="field-hint dialog-tip">
+        {{
+          backupDatabase
+            ? '数据库备份与恢复可能持续较长时间，请保持页面打开。连接中断不会终止目标机上的部署事务。'
+            : '正在替换部署文件并启动服务，请保持页面打开。连接中断不会终止目标机上的部署事务。'
+        }}
+      </p>
+      <p v-if="result?.snapshotDir && !result?.success" class="field-hint">
+        事务快照：{{ result.snapshotDir }}
+      </p>
+      <el-alert
+        v-if="transactionNeedsManual || result?.recoveryFailed"
+        title="请联系工程师完成人工恢复"
+        type="error"
+        :closable="false"
+        show-icon
+      >
+        <p>请提供事务编号、快照路径和执行详情，保留全部备份，不要清空数据或再次部署。</p>
+      </el-alert>
+      <template #footer>
+        <el-button
+          v-if="result?.success"
+          type="primary"
+          @click="goDashboardFromDialog"
+        >
+          查看集群监控
+        </el-button>
+        <el-button
+          v-if="transactionBlocked && !transactionNeedsManual"
+          type="warning"
+          :loading="recoveringTransaction"
+          @click="emit('recover')"
+        >
+          恢复上一版本
+        </el-button>
+      </template>
+    </TaskProgressDialog>
   </div>
 </template>
 
 <script setup>
-import { computed } from 'vue';
-import { Loading } from '@element-plus/icons-vue';
+import { computed, ref, watch } from 'vue';
+import TaskProgressDialog from '../../../shared/components/TaskProgressDialog.vue';
 
 const props = defineProps({
   embedded: { type: Boolean, default: false },
@@ -222,6 +238,7 @@ const props = defineProps({
   preflighting: { type: Boolean, default: false },
   preflightPassed: { type: Boolean, default: false },
   preflightMessage: { type: String, default: '' },
+  backupDatabase: { type: Boolean, default: true },
   projectChange: { type: Object, default: null },
   executing: { type: Boolean, default: false },
   recoveringTransaction: { type: Boolean, default: false },
@@ -235,7 +252,7 @@ const props = defineProps({
   diagnostics: { type: String, default: '' }
 });
 
-const emit = defineEmits(['previous', 'preflight', 'execute', 'go-dashboard', 'recover']);
+const emit = defineEmits(['previous', 'preflight', 'execute', 'go-dashboard', 'recover', 'update:backup-database']);
 
 const services = computed(() =>
   (props.plan?.services?.length
@@ -275,6 +292,37 @@ const resultTone = computed(() => {
   if (props.result?.recovered) return 'warning';
   return 'error';
 });
+const deployDialogVisible = ref(false);
+const deployDialogStatus = computed(() => {
+  if (props.executing) return '';
+  if (props.result?.success) return 'success';
+  if (props.result?.recovered) return 'warning';
+  if (props.result || props.operationError) return 'exception';
+  return '';
+});
+const deployStageText = computed(() => {
+  if (!props.executing) return props.phase || '';
+  const step = props.progressStep || '准备执行';
+  const msg = props.progressMessage ? ` · ${props.progressMessage}` : '';
+  const elapsed = props.elapsedText ? ` · 已用时 ${props.elapsedText}` : '';
+  return `${step}${msg}${elapsed}`;
+});
+watch(
+  () => props.executing,
+  (running) => {
+    if (running) deployDialogVisible.value = true;
+  }
+);
+watch(
+  () => props.result,
+  (next) => {
+    if (next) deployDialogVisible.value = true;
+  }
+);
+function goDashboardFromDialog() {
+  deployDialogVisible.value = false;
+  emit('go-dashboard');
+}
 </script>
 
 <style scoped>
@@ -326,6 +374,12 @@ h3 {
 }
 .deployment-detail {
   margin: 10px 0 18px;
+}
+.backup-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
 }
 .tag-row {
   display: flex;

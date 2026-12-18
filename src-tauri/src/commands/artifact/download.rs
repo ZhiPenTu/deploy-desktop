@@ -421,7 +421,7 @@ pub(super) fn download_artifact_blocking(
     }
     let safe_version = safe_version_key(&version);
 
-    let source_dir = dir.join("bundles").join(&id);
+    let source_dir = super::cache::bundles_dir(&dir).join(&id);
     fs::create_dir_all(&source_dir).map_err(|error| format!("创建交付包缓存目录失败：{error}"))?;
     let archive = archive_path(&source_dir, &safe_version);
     log::info!(
@@ -832,7 +832,7 @@ pub(super) fn remove_bundle_tree(
     config_root: &Path,
     id: &str,
 ) -> Result<LocalBundleRemoval, String> {
-    let root = config_root.join("bundles").join(id);
+    let root = super::cache::bundles_dir(config_root).join(id);
     if !root.is_dir() {
         return Err(format!("本地缓存目录不存在：{}", root.display()));
     }

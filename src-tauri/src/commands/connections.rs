@@ -595,14 +595,46 @@ pub(crate) fn test_managed_host_connection_blocking(app: AppHandle, id: String) 
 pub async fn setup_managed_host_access(
     app: AppHandle,
     id: String,
+    password: Option<String>,
 ) -> Result<SshTestResult, String> {
-    crate::commands::blocking::run(move || setup_managed_host_access_blocking(app, id)).await
+    crate::commands::blocking::run(move || setup_managed_host_access_blocking(app, id, password)).await
 }
 
-pub(crate) fn setup_managed_host_access_blocking(app: AppHandle, id: String) -> Result<SshTestResult, String> {
+pub(crate) fn saved_password_for_remote(
+    app: &AppHandle,
+    address: &str,
+    username: &str,
+) -> Option<String> {
+    let dir = config_dir(app).ok()?;
+    let store = load_store(&dir).ok()?;
+    let mut secrets = read_secrets(&dir).ok()?;
+    for host in &store.hosts {
+        if host.kind != HOST_KIND_SSH || host.address.trim() != address.trim() {
+            continue;
+        }
+        if let Some(cred) = store
+            .credentials
+            .iter()
+            .find(|c| c.id == host.credential_id && c.username.trim() == username.trim())
+        {
+            if let Some(pwd) = secrets.remove(&cred.id).filter(|v| !v.is_empty()) {
+                return Some(pwd);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn setup_managed_host_access_blocking(
+    app: AppHandle,
+    id: String,
+    override_password: Option<String>,
+) -> Result<SshTestResult, String> {
     let dir = config_dir(&app)?;
     let (host, credential) = host_connection_at(&dir, &id)?;
-    let password = read_secrets(&dir)?.remove(&credential.id);
+    let password = override_password
+        .filter(|value| !value.is_empty())
+        .or_else(|| read_secrets(&dir).ok().and_then(|mut s| s.remove(&credential.id)));
     setup_remote_ssh_key_blocking(
         host.address,
         host.port,

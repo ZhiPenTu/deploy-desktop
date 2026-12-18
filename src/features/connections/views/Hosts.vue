@@ -251,9 +251,28 @@ async function testHost(row) {
 }
 
 async function setupAccess(row) {
+  let overridePassword = null;
+  const cred = credentialById(row.credentialId);
+  if (cred && !cred.hasPassword) {
+    try {
+      const { value } = await ElMessageBox.prompt(
+        `当前凭证「${cred.name}（${cred.username}）」尚未保存初始密码。请输入目标主机登录密码以自动下发公钥，或留空直接查看公钥手动配置。`,
+        '配置免密登录',
+        {
+          inputType: 'password',
+          inputPlaceholder: '输入登录密码（留空则仅生成并显示公钥）',
+          confirmButtonText: '继续配置',
+          cancelButtonText: '取消'
+        }
+      );
+      overridePassword = value || null;
+    } catch {
+      return;
+    }
+  }
   busyKey.value = `setup:${row.id}`;
   try {
-    const result = await setupManagedHostAccess(row.id);
+    const result = await setupManagedHostAccess(row.id, overridePassword);
     showResult(
       result.success ? '免密登录已就绪' : '免密配置未完成',
       result.message,

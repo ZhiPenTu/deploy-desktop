@@ -31,6 +31,6 @@ export async function testManagedHostConnection(id) {
   return await invokeDesktop('test_managed_host_connection', { id });
 }
 
-export async function setupManagedHostAccess(id) {
-  return await invokeDesktop('setup_managed_host_access', { id });
+export async function setupManagedHostAccess(id, password = null) {
+  return await invokeDesktop('setup_managed_host_access', { id, password });
 }

@@ -73,7 +73,7 @@
       <span class="icon-tile neutral"><el-icon><FolderOpened /></el-icon></span>
       <span class="empty-title">还没有项目</span>
       <span class="empty-hint">
-        新建项目后填写目标主机与部署目录，再在制品中心选择交付包，即可开始部署。
+        新建项目后填写目标主机与部署目录，再在制品与离线包选择交付包，即可开始部署。
       </span>
     </div>
 

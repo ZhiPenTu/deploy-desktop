@@ -11,8 +11,9 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 
 use super::docker_bundle::{
-    bundle_archive_is_complete, bundle_cache_path_for_app, download_docker_bundle_blocking,
-    upload_docker_bundle_with_progress, DockerBundleProgress, COMPOSE_VERSION, ENGINE_VERSION,
+    bundle_cache_dir_for_app, bundle_cache_path_for_app, download_docker_bundle_blocking,
+    find_existing_bundle_path, upload_docker_bundle_with_progress, DockerBundleProgress,
+    COMPOSE_VERSION, ENGINE_VERSION,
 };
 use super::docker_engine::{DockerInstallResult, DockerInstallStep};
 
@@ -147,6 +148,7 @@ pub async fn install_docker_engine_auto(
     media_dir: Option<String>,
     arch: Option<String>,
     engine_version: Option<String>,
+    sudo_password: Option<String>,
     on_event: Channel<DockerAutoInstallProgress>,
 ) -> Result<DockerAutoInstallResult, String> {
     crate::commands::blocking::run(move || {
@@ -162,6 +164,7 @@ pub async fn install_docker_engine_auto(
             media_dir,
             arch,
             engine_version,
+            sudo_password,
             sink,
         )
     })
@@ -177,6 +180,7 @@ pub(crate) fn install_docker_engine_auto_blocking(
     media_dir: Option<String>,
     arch: Option<String>,
     engine_version: Option<String>,
+    sudo_password: Option<String>,
     on_event: ProgressSink,
 ) -> Result<DockerAutoInstallResult, String> {
     let remote = host
@@ -244,12 +248,16 @@ pub(crate) fn install_docker_engine_auto_blocking(
                 downloaded: 0,
                 total: 0,
             });
-            let result = crate::commands::remote_ssh::install_remote_docker_engine_blocking(
+            let resolved_sudo = sudo_password
+                .filter(|value| !value.is_empty())
+                .or_else(|| super::connections::saved_password_for_remote(app, address, &user));
+            let result = crate::commands::remote_ssh::install_remote_docker_engine_with_sudo_blocking(
                 address.to_string(),
                 port,
                 user,
                 key_path,
                 directory.trim_end_matches("/docker-engine").to_string(),
+                resolved_sudo,
             )?;
             finish(result, arch, &on_event)
         }
@@ -420,20 +428,19 @@ fn prepare_bundle(
     version: &str,
     on_event: &ProgressSink,
 ) -> Result<PathBuf, String> {
-    let archive = bundle_cache_path_for_app(app, arch, version)?;
-    if let Some(directory) = archive.parent() {
-        std::fs::create_dir_all(directory)
-            .map_err(|error| format!("无法创建离线包缓存目录：{error}"))?;
-    }
-    if bundle_archive_is_complete(&archive) {
+    let directory = bundle_cache_dir_for_app(app)?;
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("无法创建离线包缓存目录：{error}"))?;
+    if let Some(existing) = find_existing_bundle_path(&directory, arch, version) {
         on_event(&DockerAutoInstallProgress {
             stage: "download".to_string(),
             message: "已找到本机缓存的离线包".to_string(),
-            downloaded: archive_size(&archive),
-            total: archive_size(&archive),
+            downloaded: archive_size(&existing),
+            total: archive_size(&existing),
         });
-        return Ok(archive);
+        return Ok(existing);
     }
+    let archive = bundle_cache_path_for_app(app, arch, version)?;
     let _ = std::fs::remove_file(&archive);
     on_event(&DockerAutoInstallProgress {
         stage: "download".to_string(),

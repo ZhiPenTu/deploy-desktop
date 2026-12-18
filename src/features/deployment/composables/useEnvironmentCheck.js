@@ -1,8 +1,9 @@
 import { computed, ref } from 'vue';
-import { ElMessageBox } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   checkLocalEnv,
   checkRemoteEnv,
+  fixLocalDockerPermission,
   installDockerEngineAuto,
   predownloadDockerBundle
 } from '../../../api/tauri.js';
@@ -17,6 +18,7 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
   const envData = ref(null);
   const envError = ref('');
   const checkingEnv = ref(false);
+  const fixingDockerPermission = ref(false);
   const autoInstalling = ref(false);
   const autoInstallMessage = ref('');
   const autoInstallPercent = ref(0);
@@ -82,29 +84,56 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
     autoInstallPercent.value = 0;
     try {
       desktopGuard();
-      const response = await installDockerEngineAuto(
-        isRemote.value
-          ? {
-              host: config.remoteHost,
-              port: config.remotePort,
-              user: config.remoteUser,
-              keyPath: config.remoteKey || null,
-              arch: bundleOptions.arch.value || null,
-              engineVersion: bundleOptions.version.value || null
+      const runInstall = async (sudoPassword = null) =>
+        await installDockerEngineAuto(
+          isRemote.value
+            ? {
+                host: config.remoteHost,
+                port: config.remotePort,
+                user: config.remoteUser,
+                keyPath: config.remoteKey || null,
+                arch: bundleOptions.arch.value || null,
+                engineVersion: bundleOptions.version.value || null,
+                sudoPassword
+              }
+            : {
+                arch: bundleOptions.arch.value || null,
+                engineVersion: bundleOptions.version.value || null
+              },
+          (event) => {
+            autoInstallMessage.value = event?.message || '';
+            const total = Number(event?.total) || 0;
+            const downloaded = Number(event?.downloaded) || 0;
+            if (total > 0) {
+              autoInstallPercent.value = Math.min(99, Math.round((downloaded / total) * 100));
             }
-          : {
-              arch: bundleOptions.arch.value || null,
-              engineVersion: bundleOptions.version.value || null
-            },
-        (event) => {
-          autoInstallMessage.value = event?.message || '';
-          const total = Number(event?.total) || 0;
-          const downloaded = Number(event?.downloaded) || 0;
-          if (total > 0) {
-            autoInstallPercent.value = Math.min(99, Math.round((downloaded / total) * 100));
           }
+        );
+
+      let response = await runInstall(null);
+      const firstFailed = (response?.steps || []).find((step) => step.status === 'failed');
+      const firstErr = firstFailed?.message || response?.errorMessage || '';
+      if (!response?.success && isRemote.value && /sudo|root 权限/i.test(firstErr)) {
+        try {
+          const { value } = await ElMessageBox.prompt(
+            `目标主机当前用户（${config.remoteUser || '非 root'}）需要 sudo 密码才能安装 Docker。请输入该用户的登录密码继续安装：`,
+            '输入 sudo 密码',
+            {
+              inputType: 'password',
+              inputPlaceholder: '请输入 sudo 密码',
+              confirmButtonText: '继续安装',
+              cancelButtonText: '取消'
+            }
+          );
+          if (value) {
+            autoInstallSteps.value = [];
+            autoInstallMessage.value = '正在使用 sudo 权限安装 Docker 与 Compose';
+            response = await runInstall(value);
+          }
+        } catch {
+          // 用户取消输入密码，保留原有失败提示
         }
-      );
+      }
       autoInstallSteps.value = response?.steps || [];
       if (!response?.success) {
         const failed = (response?.steps || []).find((step) => step.status === 'failed');
@@ -170,6 +199,50 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
     }
   }
 
+  async function fixDockerPermission() {
+    if (fixingDockerPermission.value || isRemote.value) return;
+    fixingDockerPermission.value = true;
+    envError.value = '';
+    try {
+      desktopGuard();
+      let response;
+      try {
+        response = await fixLocalDockerPermission(null);
+      } catch (firstError) {
+        const msg = String(firstError?.message || firstError || '');
+        if (!/登录密码|管理员权限/i.test(msg)) {
+          throw firstError;
+        }
+        let password = '';
+        try {
+          const promptRes = await ElMessageBox.prompt(
+            '需要管理员权限才能为当前账户开通本机 Docker 访问权限。请输入当前系统账户的登录密码：',
+            '授权本机 Docker 权限',
+            {
+              inputType: 'password',
+              inputPlaceholder: '请输入当前账户登录密码',
+              confirmButtonText: '确认授权',
+              cancelButtonText: '取消'
+            }
+          );
+          password = promptRes?.value || '';
+        } catch {
+          return;
+        }
+        if (!password) return;
+        response = await fixLocalDockerPermission(password);
+      }
+      if (response?.message) {
+        ElMessage.success(response.message);
+      }
+      await checkEnvironment();
+    } catch (error) {
+      envError.value = failureText(error, '修复本机 Docker 权限', { remote: false });
+    } finally {
+      fixingDockerPermission.value = false;
+    }
+  }
+
   function invalidate() {
     envRevision += 1;
   }
@@ -183,6 +256,7 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
     envData,
     envError,
     checkingEnv,
+    fixingDockerPermission,
     autoInstalling,
     autoInstallMessage,
     autoInstallPercent,
@@ -201,6 +275,7 @@ export function useEnvironmentCheck({ config, isRemote, targetLabel, desktopGuar
     selectBundleArch: bundleOptions.selectArch,
     environmentReady,
     checkEnvironment,
+    fixDockerPermission,
     autoInstallDocker,
     predownloadDocker,
     invalidate,

@@ -36,20 +36,38 @@ if ! ls "$ENGINE_DIR"/docker-*.tgz >/dev/null 2>&1 && [ ! -d "$ENGINE_DIR/docker
   ENGINE_DIR=$ENGINE_DIR/docker-engine
 fi
 
+SUDO=
+SUDO_MODE=
 if [ "$(id -u)" -eq 0 ]; then
-  SUDO=
+  SUDO_MODE=root
 elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
   SUDO="sudo -n"
+  SUDO_MODE=nopass
+elif [ -n "${SUDO_PASS_FILE:-}" ] && [ -f "$SUDO_PASS_FILE" ] && command -v sudo >/dev/null 2>&1; then
+  if sudo -S -p '' -v < "$SUDO_PASS_FILE" >/dev/null 2>&1; then
+    SUDO="sudo -n"
+    SUDO_MODE=passfile
+  else
+    rm -f "$SUDO_PASS_FILE"
+    fail 0 "sudo 密码校验失败，请确认当前用户的登录密码正确且具备 sudo 权限" 4
+  fi
 else
-  fail 0 "安装 Docker 需要 root 权限，或为当前用户配置免密 sudo" 4
+  fail 0 "安装 Docker 需要 root 权限、免密 sudo，或在安装时提供当前用户的 sudo 密码" 4
 fi
 
 as_root() {
-  if [ -n "$SUDO" ]; then
-    $SUDO "$@"
-  else
-    "$@"
-  fi
+  case "$SUDO_MODE" in
+    root)
+      "$@"
+      ;;
+    nopass)
+      sudo -n "$@"
+      ;;
+    passfile)
+      sudo -n true >/dev/null 2>&1 || sudo -S -p '' -v < "$SUDO_PASS_FILE" >/dev/null 2>&1
+      sudo -n "$@"
+      ;;
+  esac
 }
 
 # 1. 定位 Docker 静态二进制包。
@@ -65,6 +83,9 @@ TMP=
 cleanup() {
   if [ -n "$TMP" ]; then
     rm -rf "$TMP"
+  fi
+  if [ -n "${SUDO_PASS_FILE:-}" ]; then
+    rm -f "$SUDO_PASS_FILE"
   fi
   return 0
 }

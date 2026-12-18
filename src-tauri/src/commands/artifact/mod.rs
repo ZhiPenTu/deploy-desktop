@@ -16,6 +16,7 @@ mod model;
 mod store;
 mod yunxiao;
 
+pub(crate) use cache::bundles_dir;
 pub(crate) use download::MAX_ARTIFACT_BYTES;
 use cache::*;
 use download::*;
@@ -327,7 +328,7 @@ pub async fn prepare_local_artifact_bundle(
     if path.trim().is_empty() {
         return Err("请先选择交付包文件或目录".to_string());
     }
-    let cache_root = config_dir(&app)?.join("bundles/local");
+    let cache_root = cache::bundles_dir(&config_dir(&app)?).join("local");
     tauri::async_runtime::spawn_blocking(move || {
         prepare_local_bundle(Path::new(path.trim()), &cache_root)
     })

@@ -15,10 +15,16 @@ use super::registry_sources::{reference_from_source, source_access, source_crede
 
 const SETTINGS_FILE: &str = "image-library-settings.json";
 const MANIFEST_FILE: &str = "images.json";
-const DEFAULT_DIR_NAME: &str = "部署舱";
-const LEGACY_DIR_NAME: &str = "离线部署助手";
-const DEFAULT_PACKAGE_DIR: &str = "离线镜像包";
-const DEFAULT_DOCKER_BUNDLE_DIR: &str = "Docker环境离线包";
+const DEFAULT_DIR_NAME: &str = "deploy-cabin";
+const LEGACY_DIR_NAMES: &[&str] = &["部署舱", "离线部署助手"];
+const DEFAULT_PACKAGE_DIR: &str = "images";
+const LEGACY_PACKAGE_DIR: &str = "离线镜像包";
+const DEFAULT_DOCKER_BUNDLE_DIR: &str = "docker-bundles";
+const LEGACY_DOCKER_BUNDLE_DIR: &str = "Docker环境离线包";
+const DEFAULT_ARTIFACT_DIR: &str = "artifacts";
+const LEGACY_ARTIFACT_DIR: &str = "制品交付包";
+const DEFAULT_MEDIA_DIR: &str = "deploy-cabin-media";
+const LEGACY_MEDIA_DIR: &str = "部署舱介质";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +32,7 @@ pub struct ImageLibrarySettings {
     pub offline_dir: String,
     pub default_dir: String,
     pub docker_bundle_dir: String,
+    pub artifact_dir: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -105,6 +112,9 @@ pub fn get_image_library_settings(app: AppHandle) -> Result<ImageLibrarySettings
         docker_bundle_dir: resolve_docker_bundle_dir_from_offline_dir(&offline_dir)
             .display()
             .to_string(),
+        artifact_dir: resolve_artifact_dir_from_offline_dir(&offline_dir)
+            .display()
+            .to_string(),
         offline_dir: offline_dir.display().to_string(),
         default_dir: default_offline_dir(&app).display().to_string(),
     })
@@ -129,6 +139,9 @@ pub fn save_image_library_settings(
 
     Ok(ImageLibrarySettings {
         docker_bundle_dir: resolve_docker_bundle_dir_from_offline_dir(&dir)
+            .display()
+            .to_string(),
+        artifact_dir: resolve_artifact_dir_from_offline_dir(&dir)
             .display()
             .to_string(),
         offline_dir: dir.display().to_string(),
@@ -631,15 +644,177 @@ fn default_offline_dir(app: &AppHandle) -> PathBuf {
     resolve_default_offline_dir(&base)
 }
 
-/// 优先使用新目录名；升级用户已有离线包时继续沿用旧目录，避免丢失既有发现结果。
-fn resolve_default_offline_dir(base: &Path) -> PathBuf {
-    let preferred = base.join(DEFAULT_DIR_NAME).join(DEFAULT_PACKAGE_DIR);
-    if preferred.exists() {
-        return preferred;
+fn copy_dir_no_symlinks(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
     }
-    let legacy = base.join(LEGACY_DIR_NAME).join(DEFAULT_PACKAGE_DIR);
-    if legacy.exists() {
-        return legacy;
+    if meta.is_dir() {
+        fs::create_dir_all(dest)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_dir_no_symlinks(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        fs::copy(src, dest)?;
+        Ok(())
+    } else {
+        Ok(())
+    }
+}
+
+fn move_dir_contents(src: &Path, dst: &Path) -> bool {
+    if src == dst || !src.is_dir() {
+        return true;
+    }
+    if !dst.exists() {
+        if let Some(parent) = dst.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        if fs::rename(src, dst).is_ok() {
+            return true;
+        }
+    }
+    if fs::create_dir_all(dst).is_err() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return false;
+    };
+    let mut all_ok = true;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&from) else {
+            all_ok = false;
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy() == ".DS_Store" {
+            let _ = fs::remove_file(&from);
+            continue;
+        }
+        let to = dst.join(&name);
+        if to.exists() {
+            if meta.is_dir()
+                && fs::symlink_metadata(&to)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+            {
+                if !move_dir_contents(&from, &to) {
+                    all_ok = false;
+                }
+            }
+            continue;
+        }
+        if fs::rename(&from, &to).is_ok() {
+            continue;
+        }
+        let staging = dst.join(format!(
+            ".migrating-{}-{}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        if meta.is_dir() {
+            let _ = fs::remove_dir_all(&staging);
+            if copy_dir_no_symlinks(&from, &staging).is_ok() && fs::rename(&staging, &to).is_ok() {
+                let _ = fs::remove_dir_all(&from);
+            } else {
+                let _ = fs::remove_dir_all(&staging);
+                all_ok = false;
+            }
+        } else if meta.is_file() {
+            let _ = fs::remove_file(&staging);
+            if fs::copy(&from, &staging).is_ok() && fs::rename(&staging, &to).is_ok() {
+                let _ = fs::remove_file(&from);
+            } else {
+                let _ = fs::remove_file(&staging);
+                all_ok = false;
+            }
+        }
+    }
+    let _ = fs::remove_dir(src);
+    all_ok
+}
+
+fn migrate_legacy_root_dir(legacy_root: &Path, new_root: &Path) -> bool {
+    if legacy_root == new_root || !legacy_root.is_dir() {
+        return true;
+    }
+    let mappings = [
+        (LEGACY_PACKAGE_DIR, DEFAULT_PACKAGE_DIR),
+        (LEGACY_DOCKER_BUNDLE_DIR, DEFAULT_DOCKER_BUNDLE_DIR),
+        (LEGACY_ARTIFACT_DIR, DEFAULT_ARTIFACT_DIR),
+        (LEGACY_MEDIA_DIR, DEFAULT_MEDIA_DIR),
+    ];
+    let mut all_ok = true;
+    for (old_sub, new_sub) in mappings {
+        let src = legacy_root.join(old_sub);
+        if src.is_dir() && !move_dir_contents(&src, &new_root.join(new_sub)) {
+            all_ok = false;
+        }
+    }
+    // 清理旧根目录中残留的 .DS_Store，若已为空则移除旧目录。
+    let _ = fs::remove_file(legacy_root.join(".DS_Store"));
+    let _ = fs::remove_dir(legacy_root);
+    all_ok
+}
+
+fn migrate_saved_offline_dir(saved: &Path, config_root: Option<&Path>) -> PathBuf {
+    let is_legacy_leaf = saved
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == LEGACY_PACKAGE_DIR);
+    if !is_legacy_leaf {
+        return saved.to_path_buf();
+    }
+    let Some(legacy_root) = saved.parent() else {
+        return saved.to_path_buf();
+    };
+    let is_legacy_root = legacy_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| LEGACY_DIR_NAMES.contains(&name));
+    if !is_legacy_root {
+        return saved.to_path_buf();
+    }
+    let Some(base) = legacy_root.parent() else {
+        return saved.to_path_buf();
+    };
+    let new_root = base.join(DEFAULT_DIR_NAME);
+    let ok = migrate_legacy_root_dir(legacy_root, &new_root);
+    let migrated = new_root.join(DEFAULT_PACKAGE_DIR);
+    if !ok && saved.is_dir() && !migrated.is_dir() {
+        return saved.to_path_buf();
+    }
+    if let Some(cfg_root) = config_root {
+        let updated = ImageLibrarySettingsFile {
+            offline_dir: migrated.to_string_lossy().to_string(),
+        };
+        let _ = crate::core::json_store::save(
+            &cfg_root.join(SETTINGS_FILE),
+            &updated,
+            "离线包目录设置",
+            crate::core::atomic_file::FilePermission::Default,
+        );
+    }
+    migrated
+}
+
+/// 优先使用英文默认目录；升级用户已有旧中文目录时自动迁移到英文目录结构。
+fn resolve_default_offline_dir(base: &Path) -> PathBuf {
+    let new_root = base.join(DEFAULT_DIR_NAME);
+    let preferred = new_root.join(DEFAULT_PACKAGE_DIR);
+    for legacy_name in LEGACY_DIR_NAMES {
+        let legacy_root = base.join(legacy_name);
+        if legacy_root.is_dir() {
+            migrate_legacy_root_dir(&legacy_root, &new_root);
+        }
     }
     preferred
 }
@@ -667,17 +842,20 @@ pub(crate) fn effective_offline_dir(app: &AppHandle) -> PathBuf {
     if saved.is_empty() {
         default_offline_dir(app)
     } else {
-        absolute_path(saved)
+        let cfg_root = crate::core::config::app_config_dir(app).ok();
+        migrate_saved_offline_dir(&absolute_path(saved), cfg_root.as_deref())
     }
+}
+
+fn is_package_leaf(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == DEFAULT_PACKAGE_DIR || name == LEGACY_PACKAGE_DIR)
 }
 
 /// Docker 环境离线包与离线镜像包统一放在同一离线根目录下。
 pub(crate) fn resolve_docker_bundle_dir_from_offline_dir(offline_dir: &Path) -> PathBuf {
-    if offline_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name == DEFAULT_PACKAGE_DIR)
-    {
+    if is_package_leaf(offline_dir) {
         if let Some(parent) = offline_dir.parent() {
             return parent.join(DEFAULT_DOCKER_BUNDLE_DIR);
         }
@@ -687,6 +865,37 @@ pub(crate) fn resolve_docker_bundle_dir_from_offline_dir(offline_dir: &Path) -> 
 
 pub(crate) fn effective_docker_bundle_dir(app: &AppHandle) -> PathBuf {
     resolve_docker_bundle_dir_from_offline_dir(&effective_offline_dir(app))
+}
+
+/// 制品交付包与离线镜像包、Docker 环境离线包统一放在同一离线根目录下。
+pub(crate) fn resolve_artifact_dir_from_offline_dir(offline_dir: &Path) -> PathBuf {
+    if is_package_leaf(offline_dir) {
+        if let Some(parent) = offline_dir.parent() {
+            return parent.join(DEFAULT_ARTIFACT_DIR);
+        }
+    }
+    offline_dir.join(DEFAULT_ARTIFACT_DIR)
+}
+
+#[cfg(not(test))]
+pub(crate) fn effective_artifact_dir_at(config_root: &Path) -> PathBuf {
+    let settings = crate::core::json_store::load::<ImageLibrarySettingsFile>(
+        &config_root.join(SETTINGS_FILE),
+        "离线包目录设置",
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    let saved = settings.offline_dir.trim();
+    let offline_dir = if saved.is_empty() {
+        let base = dirs::document_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        resolve_default_offline_dir(&base)
+    } else {
+        migrate_saved_offline_dir(&absolute_path(saved), Some(config_root))
+    };
+    resolve_artifact_dir_from_offline_dir(&offline_dir)
 }
 
 fn normalize_offline_dir(raw: &str) -> Result<PathBuf, String> {
@@ -1548,18 +1757,27 @@ mod tests {
     }
 
     #[test]
-    fn default_offline_dir_keeps_legacy_directory_on_upgrade() {
+    fn default_offline_dir_migrates_legacy_chinese_directory_on_upgrade() {
         let base = temp_dir("offline-dir");
         let preferred = base.join(DEFAULT_DIR_NAME).join(DEFAULT_PACKAGE_DIR);
-        let legacy = base.join(LEGACY_DIR_NAME).join(DEFAULT_PACKAGE_DIR);
+        let legacy_root = base.join(LEGACY_DIR_NAMES[1]);
+        let legacy_pkg = legacy_root.join(LEGACY_PACKAGE_DIR);
+        let legacy_docker = legacy_root.join(LEGACY_DOCKER_BUNDLE_DIR);
 
         assert_eq!(resolve_default_offline_dir(&base), preferred);
 
-        fs::create_dir_all(&legacy).unwrap();
-        assert_eq!(resolve_default_offline_dir(&base), legacy);
+        fs::create_dir_all(&legacy_pkg).unwrap();
+        fs::create_dir_all(&legacy_docker).unwrap();
+        fs::write(legacy_pkg.join("demo.tar"), b"img").unwrap();
+        fs::write(legacy_docker.join("docker-bundle-x86_64-29.10.2.tgz"), b"tgz").unwrap();
 
-        fs::create_dir_all(&preferred).unwrap();
         assert_eq!(resolve_default_offline_dir(&base), preferred);
+        assert!(preferred.join("demo.tar").is_file());
+        assert!(base
+            .join(DEFAULT_DIR_NAME)
+            .join(DEFAULT_DOCKER_BUNDLE_DIR)
+            .join("docker-bundle-x86_64-29.10.2.tgz")
+            .is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

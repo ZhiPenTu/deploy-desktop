@@ -6,6 +6,7 @@ import { requireSuccessfulResult } from '../domain/components.js';
 
 // Only the immutable context captured before confirmation reaches the executor.
 export async function invokeVersionDeployment(context, dryRun) {
+  const backupDatabase = context.backupDatabase !== false;
   const response = context.remote
     ? await deployRemoteVersion(
         context.host,
@@ -16,14 +17,16 @@ export async function invokeVersionDeployment(context, dryRun) {
         context.installDir,
         dryRun,
         Boolean(context.allowProjectSwitch),
-        context.expectedPreviousProject || ''
+        context.expectedPreviousProject || '',
+        backupDatabase
       )
     : await deployLocalVersion(
         context.bundleDir,
         context.installDir,
         dryRun,
         Boolean(context.allowProjectSwitch),
-        context.expectedPreviousProject || ''
+        context.expectedPreviousProject || '',
+        backupDatabase
       );
   if (dryRun) {
     return requireSuccessfulResult(response, '完整版本部署预检未通过');

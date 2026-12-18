@@ -386,11 +386,6 @@
             <p class="field-hint">目标 Docker 已具备清单中的全部镜像，可以直接继续。</p>
             <el-button :disabled="busy" @click="emit('recheck')">重新检查</el-button>
           </div>
-          <div v-if="importingImages && imagePhase" class="image-progress" role="status">
-            <p>{{ imagePhase }}</p>
-            <el-progress v-if="imageProgress" :percentage="imageProgress.percent" />
-            <p v-if="imageProgress?.message" class="field-hint">{{ imageProgress.message }}</p>
-          </div>
         </el-tab-pane>
         <el-tab-pane label="端口检查" name="ports">
           <p class="field-hint tab-hint">
@@ -491,6 +486,19 @@
         </el-button>
       </div>
     </div>
+
+    <TaskProgressDialog
+      v-model:visible="imageDialogVisible"
+      :title="importingImages ? '正在准备镜像' : '镜像处理结果'"
+      :running="importingImages"
+      :percent="imageProgress?.percent ?? (importingImages ? 0 : 100)"
+      :status="importingImages ? '' : reviewError ? 'exception' : 'success'"
+      :stage-text="imageDialogStage"
+      :summary="importingImages ? '' : imageResult || reviewError"
+      :summary-type="reviewError ? 'error' : 'success'"
+      :result-log="imageDiagnostics"
+      log-title="镜像处理详情"
+    />
   </div>
 </template>
 
@@ -498,6 +506,7 @@
 import { computed, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { ArrowRight } from '@element-plus/icons-vue';
+import TaskProgressDialog from '../../../shared/components/TaskProgressDialog.vue';
 import ConfigDiffDialog from './ConfigDiffDialog.vue';
 import { cleanupConflictContainers, openSshTerminal } from '../../../api/tauri.js';
 import {
@@ -615,6 +624,21 @@ async function handleCleanupConflicts() {
 
 const configDiffOpen = ref(false);
 const configDiffService = ref('');
+const imageDialogVisible = ref(false);
+const imageDialogStage = computed(() => {
+  if (props.imageProgress?.message) {
+    return props.imagePhase
+      ? `${props.imagePhase} · ${props.imageProgress.message}`
+      : props.imageProgress.message;
+  }
+  return props.imagePhase || '';
+});
+watch(
+  () => props.importingImages,
+  (running) => {
+    if (running) imageDialogVisible.value = true;
+  }
+);
 
 const offlineTableRef = ref(null);
 const selectedOfflineFiles = ref([]);

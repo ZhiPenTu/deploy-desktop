@@ -1,10 +1,5 @@
 <template>
-  <div v-if="!services.length" class="endpoint-empty card-surface">
-    <span class="icon-tile neutral"><el-icon><Connection /></el-icon></span>
-    <span class="cluster-empty-title">当前项目还没有可展示的服务端口</span>
-    <span class="cluster-empty-hint">选择并绑定交付包后，这里会显示交付包声明的服务地址。</span>
-  </div>
-  <div v-else class="endpoint-grid">
+  <div v-if="services.length" class="endpoint-grid">
     <div
       v-for="service in services"
       :key="service.serviceKey"
@@ -51,18 +46,6 @@ defineProps({
 </script>
 
 <style scoped>
-.endpoint-empty {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  align-items: center;
-  justify-content: center;
-  min-height: 140px;
-  margin-bottom: 28px;
-  padding: 24px;
-  text-align: center;
-}
-
 .endpoint-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

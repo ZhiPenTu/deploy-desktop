@@ -1,12 +1,13 @@
 //! USB 中转：把本机交付包与离线镜像包写入 USB 介质，或从介质读回用于部署更新。
 //!
-//! 写入的介质目录位于所选目录下的 `部署舱介质/`，结构如下：
+//! 写入的介质目录位于所选目录下的 `deploy-cabin-media/`，结构如下：
 //!
 //! ```text
-//! 部署舱介质/
+//! deploy-cabin-media/
 //!   media.json                 介质清单（条目、大小与摘要）
 //!   artifacts/<名称>-<版本>.tgz 交付包
 //!   images/<离线包文件名>        镜像离线包
+//!   docker-bundles/<文件名>      Docker 环境离线包
 //! ```
 //!
 //! 写入时先落同目录临时文件再改名，摘要与大小在复制过程中计算并写入清单；
@@ -28,10 +29,12 @@ use super::artifact::MAX_ARTIFACT_BYTES;
 use super::bundle::BundleMetadata;
 use crate::core::atomic_file;
 
-const MEDIA_ROOT_NAME: &str = "部署舱介质";
+const MEDIA_ROOT_NAME: &str = "deploy-cabin-media";
+const LEGACY_MEDIA_ROOT_NAME: &str = "部署舱介质";
 const MANIFEST_FILE: &str = "media.json";
 const ARTIFACT_DIR: &str = "artifacts";
 const IMAGE_DIR: &str = "images";
+const DOCKER_BUNDLE_DIR: &str = "docker-bundles";
 const DIRECT_ARTIFACT_PREFIX: &str = "file:";
 const SCHEMA_VERSION: u32 = 1;
 const COPY_BUFFER: usize = 1024 * 1024;
@@ -135,6 +138,19 @@ pub struct LocalBundleSummary {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LocalDockerBundleSummary {
+    pub path: String,
+    pub file_name: String,
+    pub arch: String,
+    pub label: String,
+    pub version: String,
+    pub compose_version: String,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsbItemResult {
     pub kind: String,
     pub label: String,
@@ -189,8 +205,10 @@ pub struct UsbImageInput {
 struct MediaRoots {
     selected: PathBuf,
     root: PathBuf,
+    legacy_root: Option<PathBuf>,
     artifacts: PathBuf,
     images: PathBuf,
+    docker_bundles: PathBuf,
 }
 
 #[tauri::command]
@@ -211,6 +229,17 @@ pub async fn list_local_artifact_bundles(
 }
 
 #[tauri::command]
+pub async fn list_local_docker_bundles(
+    app: AppHandle,
+) -> Result<Vec<LocalDockerBundleSummary>, String> {
+    crate::commands::blocking::run(move || {
+        let dir = super::docker_bundle::bundle_cache_dir_for_app(&app)?;
+        Ok(list_local_docker_bundles_blocking(&dir))
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn verify_usb_entry(media_dir: String, entry_id: String) -> Result<UsbVerification, String> {
     crate::commands::blocking::run(move || verify_usb_entry_blocking(&media_dir, &entry_id)).await
 }
@@ -221,6 +250,7 @@ pub async fn export_usb_media(
     media_dir: String,
     artifact_files: Vec<String>,
     image_files: Vec<UsbImageInput>,
+    docker_bundle_files: Option<Vec<String>>,
     on_event: Channel<UsbProgress>,
 ) -> Result<UsbExportResult, String> {
     let config_root = crate::core::config::app_config_dir(&app)?;
@@ -230,6 +260,7 @@ pub async fn export_usb_media(
             &media_dir,
             artifact_files,
             image_files,
+            docker_bundle_files.unwrap_or_default(),
             &on_event,
         )
     })
@@ -251,7 +282,7 @@ pub async fn import_usb_image(
 
 fn scan_usb_media_blocking(media_dir: &str) -> Result<UsbMediaScan, String> {
     let roots = resolve_media(media_dir)?;
-    let exists = roots.root.is_dir();
+    let exists = roots.root.is_dir() || roots.legacy_root.is_some();
     let writable = roots.writable_parent();
     let mut views = Vec::new();
     let mut listed = HashSet::new();
@@ -343,21 +374,26 @@ fn export_usb_media_blocking(
     media_dir: &str,
     artifact_files: Vec<String>,
     image_files: Vec<UsbImageInput>,
+    docker_bundle_files: Vec<String>,
     on_event: &Channel<UsbProgress>,
 ) -> Result<UsbExportResult, String> {
-    if artifact_files.is_empty() && image_files.is_empty() {
-        return Err("请选择要写入 USB 的交付包或镜像包".to_string());
+    if artifact_files.is_empty() && image_files.is_empty() && docker_bundle_files.is_empty() {
+        return Err("请选择要写入 USB 的交付包、镜像包或 Docker 环境包".to_string());
     }
 
     let roots = resolve_media_for_write(media_dir, config_root)?;
     fs::create_dir_all(&roots.artifacts)
         .map_err(|error| format!("创建介质目录失败：{error}"))?;
     fs::create_dir_all(&roots.images).map_err(|error| format!("创建介质目录失败：{error}"))?;
+    fs::create_dir_all(&roots.docker_bundles)
+        .map_err(|error| format!("创建介质目录失败：{error}"))?;
 
     let mut manifest = load_manifest(&roots.root)?.unwrap_or_default();
     let artifact_files = dedupe(artifact_files);
+    let docker_bundle_files = dedupe(docker_bundle_files);
     let artifact_total = artifact_files.len();
-    let total = artifact_total + image_files.len();
+    let image_total = image_files.len();
+    let total = artifact_total + image_total + docker_bundle_files.len();
     let mut items = Vec::with_capacity(total);
     let mut written = 0usize;
     let mut failed = 0usize;
@@ -484,6 +520,61 @@ fn export_usb_media_blocking(
         }
     }
 
+    for (index, raw_file) in docker_bundle_files.into_iter().enumerate() {
+        let current = artifact_total + image_total + index + 1;
+        let source = PathBuf::from(raw_file.trim());
+        let label = label_for_path(&source);
+        emit(
+            on_event,
+            "docker",
+            current,
+            total,
+            &label,
+            progress_percent(artifact_total + image_total + index, total),
+            "正在写入 Docker 环境包",
+            false,
+        );
+        match write_docker_bundle(&roots, &source, &mut used_names, &stamp, |percent| {
+            let base = progress_percent(artifact_total + image_total + index, total);
+            let span = if total == 0 { 100 } else { 100 / total };
+            emit(
+                on_event,
+                "docker",
+                current,
+                total,
+                &label,
+                base + percent.saturating_mul(span) / 100,
+                "正在写入 Docker 环境包",
+                false,
+            );
+        }) {
+            Ok(mut entry) => {
+                let entry_label = entry.label.clone();
+                manifest
+                    .entries
+                    .retain(|item| item.id != entry.id && item.file != entry.file);
+                entry.added_at = stamp.clone();
+                manifest.entries.push(entry);
+                written += 1;
+                items.push(UsbItemResult {
+                    kind: String::from("docker"),
+                    label: entry_label,
+                    success: true,
+                    message: String::from("已写入"),
+                });
+            }
+            Err(error) => {
+                failed += 1;
+                items.push(UsbItemResult {
+                    kind: String::from("docker"),
+                    label,
+                    success: false,
+                    message: error,
+                });
+            }
+        }
+    }
+
     if written > 0 {
         manifest.schema_version = SCHEMA_VERSION;
         manifest.updated_at = stamp;
@@ -518,16 +609,24 @@ fn import_usb_image_blocking(
 ) -> Result<UsbImageImport, String> {
     let roots = resolve_media(media_dir)?;
     let (root, entry) = listed_media_entry(&roots, entry_id)?;
-    if entry.kind != "image" {
-        return Err("该条目不是镜像包".to_string());
+    let is_docker_bundle = entry.kind == "docker";
+    if entry.kind != "image" && !is_docker_bundle {
+        return Err("该条目不是镜像包或 Docker 环境包".to_string());
     }
 
     let source = resolve_entry_file(root, &entry)?;
     let file_name = entry_file_name(&entry)?;
-    if !is_image_file(&file_name) {
-        return Err("介质中的镜像包文件名无效，请重新写入".to_string());
+    let valid_ext = if is_docker_bundle {
+        let lower = file_name.to_ascii_lowercase();
+        lower.ends_with(".tgz") || lower.ends_with(".tar.gz")
+    } else {
+        is_image_file(&file_name)
+    };
+    if !valid_ext {
+        return Err("介质中的离线包文件名无效，请重新写入".to_string());
     }
 
+    let kind_label = if is_docker_bundle { "Docker 环境包" } else { "镜像包" };
     emit(
         on_event,
         "verify",
@@ -535,7 +634,7 @@ fn import_usb_image_blocking(
         1,
         &entry.label,
         0,
-        "正在校验镜像包",
+        &format!("正在校验{kind_label}"),
         false,
     );
     let size = entry.size_bytes;
@@ -547,23 +646,37 @@ fn import_usb_image_blocking(
             1,
             &entry.label,
             percent / 2,
-            "正在校验镜像包",
+            &format!("正在校验{kind_label}"),
             false,
         );
     })?;
     if digest != entry.sha256 {
-        return Err("镜像包校验未通过，文件可能已损坏，请重新写入 USB".to_string());
+        return Err(format!("{kind_label}校验未通过，文件可能已损坏，请重新写入 USB"));
     }
 
-    let offline_dir = super::image_library::effective_offline_dir(app);
-    fs::create_dir_all(&offline_dir).map_err(|error| format!("创建离线包目录失败：{error}"))?;
-    let target = offline_dir.join(&file_name);
-    let mut message = String::from("已复制到离线包目录");
+    let dest_dir = if is_docker_bundle {
+        super::docker_bundle::bundle_cache_dir_for_app(app)?
+    } else {
+        super::image_library::effective_offline_dir(app)
+    };
+    fs::create_dir_all(&dest_dir).map_err(|error| format!("创建目标离线目录失败：{error}"))?;
+    let target = dest_dir.join(&file_name);
+    let mut message = if is_docker_bundle {
+        String::from("已复制到 Docker 环境离线包目录")
+    } else {
+        String::from("已复制到离线镜像包目录")
+    };
     if target.is_file() {
         let existing = super::bundle::sha256_path(&target)?;
         if existing == entry.sha256 {
-            message = String::from("离线包目录中已有相同的镜像包");
-            super::image_library::record_offline_package(&offline_dir, &file_name, &entry.images)?;
+            message = if is_docker_bundle {
+                String::from("本机已有相同的 Docker 环境离线包")
+            } else {
+                String::from("离线包目录中已有相同的镜像包")
+            };
+            if !is_docker_bundle {
+                super::image_library::record_offline_package(&dest_dir, &file_name, &entry.images)?;
+            }
             emit(
                 on_event,
                 "done",
@@ -580,7 +693,7 @@ fn import_usb_image_blocking(
             });
         }
         return Err(format!(
-            "离线包目录中已有同名但内容不同的文件：{file_name}，请先在「镜像与离线包」中处理"
+            "目标目录中已有同名但内容不同的文件：{file_name}，请先处理后再导入"
         ));
     }
 
@@ -591,7 +704,7 @@ fn import_usb_image_blocking(
         1,
         &entry.label,
         50,
-        "正在复制镜像包",
+        &format!("正在复制{kind_label}"),
         false,
     );
     let (written_digest, written_size) = copy_file_hashed(&source, &target, |percent| {
@@ -602,15 +715,17 @@ fn import_usb_image_blocking(
             1,
             &entry.label,
             50 + percent / 2,
-            "正在复制镜像包",
+            &format!("正在复制{kind_label}"),
             false,
         );
     })?;
     if written_digest != entry.sha256 || written_size != entry.size_bytes {
         let _ = fs::remove_file(&target);
-        return Err("镜像包复制后校验未通过，请重试".to_string());
+        return Err(format!("{kind_label}复制后校验未通过，请重试"));
     }
-    super::image_library::record_offline_package(&offline_dir, &file_name, &entry.images)?;
+    if !is_docker_bundle {
+        super::image_library::record_offline_package(&dest_dir, &file_name, &entry.images)?;
+    }
 
     emit(
         on_event,
@@ -694,7 +809,7 @@ fn list_local_bundles_blocking(
     config_root: &Path,
     source_names: &[(String, String)],
 ) -> Result<Vec<LocalBundleSummary>, String> {
-    let bundles_root = config_root.join("bundles");
+    let bundles_root = super::artifact::bundles_dir(config_root);
     if !bundles_root.is_dir() {
         return Ok(Vec::new());
     }
@@ -819,12 +934,17 @@ fn write_artifact_archive(
     } else {
         ".tgz"
     };
+    let name_base = if !bundle_meta.product.trim().is_empty() {
+        bundle_meta.product.trim()
+    } else {
+        label.as_str()
+    };
     let file_name = unique_name(
         used_names,
         &format!(
             "{}-{}{}",
-            sanitize_name(&label, "交付包"),
-            sanitize_name(version, "版本"),
+            sanitize_name(name_base, "artifact"),
+            sanitize_name(version, "version"),
             extension
         ),
     );
@@ -890,6 +1010,109 @@ fn write_image(
         product: String::new(),
         display_name: String::new(),
         images: images.to_vec(),
+        size_bytes: size,
+        sha256: digest,
+        added_at: stamp.to_string(),
+    })
+}
+
+fn list_local_docker_bundles_blocking(dir: &Path) -> Vec<LocalDockerBundleSummary> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || !super::docker_bundle::bundle_archive_is_complete(&path) {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        let Some((arch, version, compose_version)) =
+            super::docker_bundle::parse_bundle_file_name(&file_name)
+        else {
+            continue;
+        };
+        let label = match arch.as_str() {
+            "x86_64" => "AMD64（x86_64）".to_string(),
+            "aarch64" => "ARM64（aarch64）".to_string(),
+            other => other.to_string(),
+        };
+        let meta = fs::metadata(&path).ok();
+        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_ms = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        items.push(LocalDockerBundleSummary {
+            path: path.display().to_string(),
+            file_name,
+            arch,
+            label,
+            version,
+            compose_version: compose_version.unwrap_or_default(),
+            size_bytes,
+            modified_ms,
+        });
+    }
+    items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.file_name.cmp(&b.file_name)));
+    items
+}
+
+fn write_docker_bundle(
+    roots: &MediaRoots,
+    source: &Path,
+    used_names: &mut Vec<String>,
+    stamp: &str,
+    mut progress: impl FnMut(usize),
+) -> Result<MediaEntry, String> {
+    let meta = fs::symlink_metadata(source)
+        .map_err(|error| format!("无法读取所选 Docker 环境包：{error}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(String::from("不能使用符号链接作为 Docker 环境包，请选择实际文件"));
+    }
+    if !meta.is_file() {
+        return Err(String::from("所选 Docker 环境包不是文件，请重新选择"));
+    }
+    ensure_outside_media(source, &roots.root)?;
+    let file_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| String::from("Docker 环境包文件名无法识别"))?
+        .to_string();
+    let lower = file_name.to_ascii_lowercase();
+    if !(lower.ends_with(".tgz") || lower.ends_with(".tar.gz")) {
+        return Err(String::from("只能写入 .tgz 或 .tar.gz Docker 环境离线包"));
+    }
+    let file_name = unique_name(used_names, &file_name);
+    let target = roots.docker_bundles.join(&file_name);
+    let relative = format!("{DOCKER_BUNDLE_DIR}/{file_name}");
+    let (digest, size) = copy_file_hashed(source, &target, &mut progress)?;
+
+    let (arch_label, version) = super::docker_bundle::parse_bundle_file_name(&file_name)
+        .map(|(arch, ver, compose_ver)| {
+            let lbl = match arch.as_str() {
+                "x86_64" => "Docker AMD64（x86_64）".to_string(),
+                "aarch64" => "Docker ARM64（aarch64）".to_string(),
+                other => format!("Docker {other}"),
+            };
+            let full_ver = match compose_ver {
+                Some(cv) if !cv.is_empty() => format!("{ver} / Compose {cv}"),
+                _ => ver,
+            };
+            (lbl, full_ver)
+        })
+        .unwrap_or_else(|| (file_name.clone(), String::new()));
+
+    Ok(MediaEntry {
+        id: entry_id("docker", &digest),
+        kind: String::from("docker"),
+        file: relative,
+        label: file_name,
+        version,
+        product: String::from("Docker"),
+        display_name: arch_label,
+        images: Vec::new(),
         size_bytes: size,
         sha256: digest,
         added_at: stamp.to_string(),
@@ -983,11 +1206,18 @@ fn hash_file_with_progress(
 fn resolve_media(media_dir: &str) -> Result<MediaRoots, String> {
     let selected = media_selection(media_dir)?;
     let root = media_root(&selected);
+    let legacy_candidate = selected.join(LEGACY_MEDIA_ROOT_NAME);
+    let legacy_root = (legacy_candidate != selected
+        && legacy_candidate != root
+        && legacy_candidate.is_dir())
+    .then_some(legacy_candidate);
     Ok(MediaRoots {
         selected,
         artifacts: root.join(ARTIFACT_DIR),
         images: root.join(IMAGE_DIR),
+        docker_bundles: root.join(DOCKER_BUNDLE_DIR),
         root,
+        legacy_root,
     })
 }
 
@@ -1010,9 +1240,9 @@ fn resolve_media_for_write(media_dir: &str, config_root: &Path) -> Result<MediaR
 
 impl MediaRoots {
     fn manifest_locations(&self) -> impl Iterator<Item = (&Path, &'static str)> {
-        std::iter::once((self.selected.as_path(), "selected:")).chain(
-            (self.root != self.selected).then_some((self.root.as_path(), "nested:")),
-        )
+        std::iter::once((self.selected.as_path(), "selected:"))
+            .chain((self.root != self.selected).then_some((self.root.as_path(), "nested:")))
+            .chain(self.legacy_root.as_deref().map(|path| (path, "legacy:")))
     }
 
     fn writable_parent(&self) -> bool {
@@ -1048,11 +1278,10 @@ fn media_selection(media_dir: &str) -> Result<PathBuf, String> {
 }
 
 fn media_root(selected: &Path) -> PathBuf {
-    if selected
-        .file_name()
-        .and_then(|name| name.to_str())
-        == Some(MEDIA_ROOT_NAME)
-    {
+    if matches!(
+        selected.file_name().and_then(|name| name.to_str()),
+        Some(MEDIA_ROOT_NAME | LEGACY_MEDIA_ROOT_NAME)
+    ) {
         selected.to_path_buf()
     } else {
         selected.join(MEDIA_ROOT_NAME)
@@ -1456,7 +1685,9 @@ mod tests {
             selected: base.join("usb"),
             artifacts: root.join(ARTIFACT_DIR),
             images: root.join(IMAGE_DIR),
+            docker_bundles: root.join(DOCKER_BUNDLE_DIR),
             root: root.clone(),
+            legacy_root: None,
         };
 
         let mut used = Vec::new();
