@@ -287,6 +287,9 @@ mod tests {
     fn permission_error_is_actionable() {
         let message = friendly_install_error("Permission denied (os error 13)".to_string());
         assert!(message.contains("权限"));
+        #[cfg(target_os = "linux")]
+        assert!(message.contains("管理员权限"));
+        #[cfg(not(target_os = "linux"))]
         assert!(message.contains("应用程序"));
     }
 
