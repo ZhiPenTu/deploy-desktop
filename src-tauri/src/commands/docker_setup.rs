@@ -495,7 +495,7 @@ fi
 
     let input = match password {
         Some(pass) if !nopasswd => Input::Bytes(format!("{pass}\n").into_bytes()),
-        _ => Input::None,
+        _ => Input::Bytes(Vec::new()),
     };
 
     let output = process::run(
