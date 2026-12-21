@@ -21,6 +21,7 @@ export async function useDesktopBackend(
     remoteEnv = null,
     dialogPath = '',
     dockerOfflineCatalog = null,
+    localDockerBundles = [],
     preparedBundle = null,
     bundlePlan = null,
     bundleConfig = null,
@@ -55,6 +56,7 @@ export async function useDesktopBackend(
     initialRemoteEnv,
     initialDialogPath,
     initialDockerOfflineCatalog,
+    initialLocalDockerBundles,
     initialPreparedBundle,
     initialBundlePlan,
     initialBundleConfig,
@@ -88,6 +90,7 @@ export async function useDesktopBackend(
       remoteEnv: structuredClone(initialRemoteEnv),
       dialogPath: initialDialogPath,
       dockerOfflineCatalog: structuredClone(initialDockerOfflineCatalog),
+      localDockerBundles: structuredClone(initialLocalDockerBundles),
       preparedBundle: structuredClone(initialPreparedBundle),
       bundlePlan: structuredClone(initialBundlePlan),
       bundleConfig: structuredClone(initialBundleConfig),
@@ -194,7 +197,7 @@ export async function useDesktopBackend(
               sha256: 'test-digest'
             };
           case 'list_local_docker_bundles':
-            return [];
+            return structuredClone(state.localDockerBundles || []);
           case 'fix_local_docker_permission':
             return {
               readyNow: true,
@@ -522,6 +525,7 @@ export async function useDesktopBackend(
     initialRemoteEnv: remoteEnv,
     initialDialogPath: dialogPath,
     initialDockerOfflineCatalog: dockerOfflineCatalog,
+    initialLocalDockerBundles: localDockerBundles,
     initialPreparedBundle: preparedBundle,
     initialBundlePlan: bundlePlan,
     initialBundleConfig: bundleConfig,

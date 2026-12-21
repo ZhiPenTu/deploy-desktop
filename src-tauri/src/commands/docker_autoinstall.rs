@@ -268,9 +268,11 @@ pub(crate) fn install_docker_engine_auto_blocking(
                 downloaded: 0,
                 total: 0,
             });
-            let result = crate::commands::docker_engine::install_offline_docker_engine_blocking(
-                archive.to_string_lossy().to_string(),
-            )?;
+            let result =
+                crate::commands::docker_engine::install_offline_docker_engine_with_sudo_blocking(
+                    archive.to_string_lossy().to_string(),
+                    sudo_password,
+                )?;
             finish(result, arch, &on_event)
         }
     }

@@ -24,6 +24,13 @@ pub async fn install_offline_docker_engine(
 pub(crate) fn install_offline_docker_engine_blocking(
     bundle_dir: String,
 ) -> Result<DockerInstallResult, String> {
+    install_offline_docker_engine_with_sudo_blocking(bundle_dir, None)
+}
+
+pub(crate) fn install_offline_docker_engine_with_sudo_blocking(
+    bundle_dir: String,
+    sudo_password: Option<String>,
+) -> Result<DockerInstallResult, String> {
     let os = std::env::consts::OS;
 
     if os != "linux" {
@@ -75,8 +82,16 @@ pub(crate) fn install_offline_docker_engine_blocking(
         engine_dir = temp;
         extracted = Some(engine_dir.clone());
     }
+    let sudo_prefix = match sudo_password.filter(|value| !value.is_empty()) {
+        Some(pwd) => format!(
+            "SUDO_PASS_FILE=$(mktemp /tmp/.deploy-sudo-XXXXXX)\ntrap 'rm -f \"$SUDO_PASS_FILE\"' EXIT INT TERM HUP\nchmod 600 \"$SUDO_PASS_FILE\"\nprintf '%s\\n' {} > \"$SUDO_PASS_FILE\"\nexport SUDO_PASS_FILE\n",
+            crate::core::shell::quote(&pwd)
+        ),
+        None => String::new(),
+    };
     let script = format!(
-        "ENGINE_DIR={}\nexport ENGINE_DIR\n{}",
+        "{}ENGINE_DIR={}\nexport ENGINE_DIR\n{}",
+        sudo_prefix,
         crate::core::shell::quote(&engine_dir.to_string_lossy()),
         crate::commands::docker_bundle::install_script()
     );
