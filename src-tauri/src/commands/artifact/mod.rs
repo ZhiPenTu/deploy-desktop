@@ -154,6 +154,43 @@ pub fn delete_artifact_token(app: AppHandle, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn lookup_yunxiao_pipeline_info(
+    app: AppHandle,
+    input: YunxiaoPipelineLookupInput,
+) -> Result<YunxiaoPipelineInfo, String> {
+    let org_id = input.org_id.trim().to_string();
+    let pipeline_id = input.pipeline_id.trim().to_string();
+    if org_id.is_empty() || pipeline_id.is_empty() {
+        return Err("请先填写组织 ID 和流水线 ID".to_string());
+    }
+    let dir = config_dir(&app)?;
+    let token = if let Some(raw) = input
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        raw.to_string()
+    } else if !input.token_id.trim().is_empty() {
+        stored_token(&dir, input.token_id.trim())?
+            .ok_or_else(|| "所选访问令牌内容缺失，请先在设置中补充令牌".to_string())?
+    } else if !input.source_id.trim().is_empty() {
+        secret_get(&dir, input.source_id.trim())?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "未找到该制品源保存的访问令牌，请选择或新建令牌".to_string())?
+    } else {
+        return Err("请先选择访问令牌".to_string());
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        yunxiao::lookup_yunxiao_pipeline_info(&token, &org_id, &pipeline_id)
+    })
+    .await
+    .map_err(|e| format!("读取流水线信息失败：{e}"))?
+}
+
+#[tauri::command]
 pub fn save_artifact_source(
     app: AppHandle,
     source: ArtifactSourceInput,

@@ -40,6 +40,23 @@ pub struct ArtifactSourceInput {
     pub token_id: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct YunxiaoPipelineLookupInput {
+    pub org_id: String,
+    pub pipeline_id: String,
+    pub token_id: String,
+    pub token: Option<String>,
+    pub source_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YunxiaoPipelineInfo {
+    pub pipeline_name: String,
+    pub artifact_names: Vec<String>,
+}
+
 /// 可复用的云效个人访问令牌，只保存名称与时间，令牌内容单独存放。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

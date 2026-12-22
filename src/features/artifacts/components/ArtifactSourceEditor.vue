@@ -7,7 +7,7 @@
   >
     <el-form label-width="112px" label-position="left">
       <el-form-item label="名称">
-        <el-input v-model="form.name" placeholder="例如：生产交付流水线" />
+        <el-input v-model="form.name" placeholder="留空时可随流水线自动填充" />
       </el-form-item>
       <el-form-item label="类型">
         <el-select v-model="form.type" style="width: 100%">
@@ -16,18 +16,33 @@
         </el-select>
       </el-form-item>
       <template v-if="form.type === 'yunxiaoFlow'">
-        <el-form-item label="制品名">
-          <el-input v-model="form.artifactName" placeholder="deploy-bundle" />
-        </el-form-item>
         <el-form-item label="组织 ID">
-          <el-input v-model="form.orgId" placeholder="云效组织 ID" />
+          <el-input v-model="form.orgId" placeholder="云效组织 ID" @blur="maybeAutoLookup" />
         </el-form-item>
         <el-form-item label="流水线 ID">
-          <el-input v-model="form.pipelineId" placeholder="数字流水线 ID" />
+          <div class="inline-action-field">
+            <el-input
+              v-model="form.pipelineId"
+              placeholder="数字流水线 ID"
+              @blur="maybeAutoLookup"
+            />
+            <el-button
+              :loading="lookingUp"
+              :disabled="!canLookup || saving"
+              @click="lookupPipeline({ silent: false })"
+            >
+              读取信息
+            </el-button>
+          </div>
         </el-form-item>
         <el-form-item label="访问令牌">
           <div class="token-field">
-            <el-select v-model="form.tokenId" placeholder="选择已保存的令牌" style="width: 100%">
+            <el-select
+              v-model="form.tokenId"
+              placeholder="选择已保存的令牌"
+              style="width: 100%"
+              @change="maybeAutoLookup"
+            >
               <el-option
                 v-for="item in tokens"
                 :key="item.id"
@@ -53,9 +68,36 @@
               show-password
               autocomplete="new-password"
               placeholder="云效个人访问令牌"
+              @blur="maybeAutoLookup"
             />
           </el-form-item>
         </template>
+        <el-form-item label="制品名">
+          <div class="token-field">
+            <el-select
+              v-if="detectedArtifacts.length > 1"
+              v-model="form.artifactName"
+              filterable
+              allow-create
+              default-first-option
+              placeholder="选择或输入制品名"
+              style="width: 100%"
+            >
+              <el-option
+                v-for="name in detectedArtifacts"
+                :key="name"
+                :label="name"
+                :value="name"
+              />
+            </el-select>
+            <el-input
+              v-else
+              v-model="form.artifactName"
+              placeholder="填写流水线 ID 后自动读取，也可手动修改"
+            />
+            <p v-if="lookupHint" class="field-hint">{{ lookupHint }}</p>
+          </div>
+        </el-form-item>
       </template>
       <template v-else>
         <el-form-item label="制品名" required>
@@ -70,7 +112,7 @@
       </template>
     </el-form>
     <div v-if="form.type === 'yunxiaoFlow'" class="dialog-tip">
-      令牌仅保存在本机，供当前用户读取，并可在多个云效制品源之间复用。
+      令牌仅保存在本机，供当前用户读取，并可在多个云效制品源之间复用。填写组织 ID、流水线 ID 并选择令牌后，会自动读取流水线名称和制品名。
     </div>
     <template #footer>
       <el-button @click="visible = false">取消</el-button>
@@ -82,7 +124,12 @@
 <script setup>
 import { computed, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
-import { listArtifactTokens, saveArtifactSource, saveArtifactToken } from '../../../api/tauri.js';
+import {
+  listArtifactTokens,
+  lookupYunxiaoPipelineInfo,
+  saveArtifactSource,
+  saveArtifactToken
+} from '../../../api/tauri.js';
 import { errorText } from '../../../shared/errors.js';
 
 const props = defineProps({
@@ -99,6 +146,10 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'saved']);
 
 const saving = ref(false);
+const lookingUp = ref(false);
+const lookupHint = ref('');
+const detectedArtifacts = ref([]);
+const lastLookupKey = ref('');
 const tokens = ref([]);
 const newToken = reactive({ name: '', value: '' });
 const form = reactive({
@@ -107,7 +158,7 @@ const form = reactive({
   type: 'yunxiaoFlow',
   orgId: '',
   pipelineId: '',
-  artifactName: 'deploy-bundle',
+  artifactName: '',
   version: '',
   downloadUrl: '',
   tokenId: '',
@@ -126,6 +177,13 @@ const legacyToken = computed(
 const selectedTokenMissing = computed(() =>
   tokens.value.some((item) => item.id === form.tokenId && !item.hasToken)
 );
+const canLookup = computed(() => {
+  if (form.type !== 'yunxiaoFlow') return false;
+  if (!form.orgId.trim() || !form.pipelineId.trim()) return false;
+  if (form.tokenId === '__new__') return Boolean(newToken.value.trim());
+  if (form.tokenId === '__legacy__') return Boolean(form.id);
+  return Boolean(form.tokenId) && !selectedTokenMissing.value;
+});
 
 watch(
   () => [props.modelValue, props.source],
@@ -145,7 +203,7 @@ async function resetForm() {
     type: source.type || 'yunxiaoFlow',
     orgId: source.orgId || '',
     pipelineId: source.pipelineId || '',
-    artifactName: source.artifactName || 'deploy-bundle',
+    artifactName: source.artifactName || (source.type === 'url' ? 'deploy-bundle' : ''),
     version: source.version || (source.lastVersion !== 'manual' ? source.lastVersion : '') || '',
     downloadUrl: source.downloadUrl || '',
     tokenId: source.tokenId || '',
@@ -153,6 +211,9 @@ async function resetForm() {
   });
   newToken.name = '';
   newToken.value = '';
+  lookupHint.value = '';
+  detectedArtifacts.value = [];
+  lastLookupKey.value = '';
   await loadTokens();
   if (!form.tokenId) {
     form.tokenId = defaultTokenId();
@@ -175,7 +236,74 @@ function defaultTokenId() {
   return '';
 }
 
+function currentLookupKey() {
+  const tokenPart = form.tokenId === '__new__' ? newToken.value.trim() : form.tokenId;
+  return `${form.orgId.trim()}|${form.pipelineId.trim()}|${tokenPart}`;
+}
+
+function maybeAutoLookup() {
+  if (!canLookup.value || lookingUp.value) return;
+  const key = currentLookupKey();
+  if (key === lastLookupKey.value) return;
+  lookupPipeline({ silent: true });
+}
+
+async function lookupPipeline({ silent = false } = {}) {
+  if (!canLookup.value) {
+    if (!silent) {
+      ElMessage.warning('请先填写组织 ID、流水线 ID 并选择有效的访问令牌');
+    }
+    return false;
+  }
+  const key = currentLookupKey();
+  lookingUp.value = true;
+  lookupHint.value = '正在读取流水线信息…';
+  try {
+    const info = await lookupYunxiaoPipelineInfo({
+      orgId: form.orgId.trim(),
+      pipelineId: form.pipelineId.trim(),
+      tokenId: form.tokenId !== '__new__' && form.tokenId !== '__legacy__' ? form.tokenId : '',
+      token: form.tokenId === '__new__' ? newToken.value.trim() : null,
+      sourceId: form.tokenId === '__legacy__' ? form.id : ''
+    });
+    lastLookupKey.value = key;
+    const names = Array.isArray(info?.artifactNames) ? info.artifactNames : [];
+    detectedArtifacts.value = names;
+    if (info?.pipelineName && !form.name.trim()) {
+      form.name = info.pipelineName;
+    }
+    if (names.length) {
+      if (!form.artifactName.trim() || !silent || !names.includes(form.artifactName.trim())) {
+        form.artifactName = names[0];
+      }
+      lookupHint.value = names.length > 1
+        ? `已从流水线读取 ${names.length} 个制品名，可从下拉框切换。`
+        : `已自动读取制品名：${names[0]}`;
+      if (!silent) {
+        ElMessage.success('已读取流水线信息');
+      }
+      return true;
+    }
+    lookupHint.value = '已连接流水线，但尚未读取到上传的制品名，请先运行一次流水线或手动填写。';
+    if (!silent) {
+      ElMessage.warning('未在流水线中找到制品名，请手动填写');
+    }
+    return false;
+  } catch (error) {
+    lookupHint.value = '';
+    if (!silent) {
+      ElMessage.error(errorText(error));
+    }
+    return false;
+  } finally {
+    lookingUp.value = false;
+  }
+}
+
 async function save() {
+  if (form.type === 'yunxiaoFlow' && !form.artifactName.trim() && canLookup.value) {
+    await lookupPipeline({ silent: true });
+  }
   if (!form.name.trim() || !form.artifactName.trim()) {
     ElMessage.warning('请填写名称和制品名');
     return;
@@ -235,6 +363,17 @@ async function save() {
 </script>
 
 <style scoped>
+.inline-action-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.inline-action-field :deep(.el-input) {
+  flex: 1 1 auto;
+}
+
 .token-field {
   width: 100%;
 }
@@ -247,7 +386,7 @@ async function save() {
 }
 
 .field-hint {
-  margin: 0;
+  margin: 6px 0 0;
   font-size: 11px;
   line-height: 1.55;
   color: var(--text-muted);

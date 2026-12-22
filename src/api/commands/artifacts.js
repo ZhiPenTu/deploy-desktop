@@ -5,6 +5,10 @@ export async function listArtifactSources() {
   return await invokeDesktop('list_artifact_sources');
 }
 
+export async function lookupYunxiaoPipelineInfo(input) {
+  return await invokeDesktop('lookup_yunxiao_pipeline_info', { input });
+}
+
 export async function saveArtifactSource(source) {
   return await invokeDesktop('save_artifact_source', { source });
 }

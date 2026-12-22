@@ -165,6 +165,121 @@ pub(super) fn find_key_i64_inner(value: &Value, key: &str, dotted: &str) -> i64 
     }
 }
 
+pub(super) fn normalize_artifact_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if let Some(stripped) = trimmed.strip_suffix(".tar.gz") {
+        return stripped.to_string();
+    }
+    if let Some(stripped) = trimmed.strip_suffix(".tgz") {
+        return stripped.to_string();
+    }
+    trimmed.to_string()
+}
+
+pub(super) fn push_unique_artifact(out: &mut Vec<String>, candidate: &str) {
+    let normalized = normalize_artifact_name(candidate);
+    if normalized.is_empty() || normalized.contains("${") {
+        return;
+    }
+    if !out.iter().any(|existing| existing == &normalized) {
+        out.push(normalized);
+    }
+}
+
+/// 从流水线 YAML 配置中提取 `artifact: xxx` 字段作为回退（当流水线尚无成功运行记录时）。
+pub(super) fn extract_artifact_names_from_yaml(yaml: &str, out: &mut Vec<String>) {
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = trimmed
+            .strip_prefix("artifact:")
+            .or_else(|| trimmed.strip_prefix("\"artifact\":"))
+        else {
+            continue;
+        };
+        let value = rest.split('#').next().unwrap_or("").trim();
+        let value = value.trim_end_matches(',').trim();
+        push_unique_artifact(out, value);
+    }
+}
+
+pub(super) fn extract_pipeline_info_from_values(
+    pipeline_detail: Option<&Value>,
+    run_detail: Option<&Value>,
+) -> YunxiaoPipelineInfo {
+    let mut pipeline_name = String::new();
+    let mut artifact_names = Vec::new();
+
+    if let Some(detail) = run_detail {
+        let mut artifacts = Vec::new();
+        collect_artifacts(detail, &mut artifacts);
+        for item in artifacts {
+            if let Some(name) = item.get("artifact").and_then(Value::as_str) {
+                push_unique_artifact(&mut artifact_names, name);
+            }
+        }
+    }
+
+    if let Some(pipeline) = pipeline_detail {
+        pipeline_name = json_str(pipeline, "name").trim().to_string();
+        if pipeline_name.is_empty() {
+            pipeline_name = find_key_string(pipeline, "pipelineName")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+        }
+        if let Some(flow_yaml) = pipeline
+            .pointer("/pipelineConfig/flow")
+            .and_then(Value::as_str)
+            .or_else(|| pipeline.get("flow").and_then(Value::as_str))
+        {
+            extract_artifact_names_from_yaml(flow_yaml, &mut artifact_names);
+        }
+    }
+
+    YunxiaoPipelineInfo {
+        pipeline_name,
+        artifact_names,
+    }
+}
+
+pub(super) fn lookup_yunxiao_pipeline_info(
+    token: &str,
+    org_id: &str,
+    pipeline_id: &str,
+) -> Result<YunxiaoPipelineInfo, String> {
+    let pipeline_url = format!("{FLOW_API}/{org_id}/pipelines/{pipeline_id}");
+    let pipeline_detail = http_get_json(token, &pipeline_url)?;
+
+    let runs_url = format!("{FLOW_API}/{org_id}/pipelines/{pipeline_id}/runs?page=1&perPage=5");
+    let mut latest_run_detail = None;
+    if let Ok(runs_val) = http_get_json(token, &runs_url) {
+        if let Some(runs) = runs_val.as_array() {
+            let target_run = runs
+                .iter()
+                .find(|item| json_str(item, "status") == "SUCCESS")
+                .or_else(|| runs.first());
+            if let Some(run) = target_run {
+                let run_id = json_i64(run, "pipelineRunId");
+                if run_id > 0 {
+                    let detail_url =
+                        format!("{FLOW_API}/{org_id}/pipelines/{pipeline_id}/runs/{run_id}");
+                    if let Ok(detail) = http_get_json(token, &detail_url) {
+                        latest_run_detail = Some(detail);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(extract_pipeline_info_from_values(
+        Some(&pipeline_detail),
+        latest_run_detail.as_ref(),
+    ))
+}
+
 pub(super) fn pick_artifact(value: &Value, artifact_name: &str) -> Option<Value> {
     let mut candidates = Vec::new();
     collect_artifacts(value, &mut candidates);

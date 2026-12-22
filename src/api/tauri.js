@@ -9,6 +9,7 @@ export {
 
 export {
   listArtifactSources,
+  lookupYunxiaoPipelineInfo,
   saveArtifactSource,
   deleteArtifactSource,
   listArtifactTokens,

@@ -137,6 +137,7 @@ pub fn run() {
             get_update_settings,
             save_update_settings,
             list_artifact_sources,
+            lookup_yunxiao_pipeline_info,
             save_artifact_source,
             delete_artifact_source,
             list_artifact_tokens,
