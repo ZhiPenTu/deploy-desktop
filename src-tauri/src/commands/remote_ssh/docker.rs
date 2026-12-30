@@ -21,7 +21,12 @@ pub(crate) fn install_remote_docker_engine_with_sudo_blocking(
     sudo_password: Option<String>,
 ) -> Result<DockerInstallResult, String> {
     let key = resolve_existing_key(key_path, &host)?;
-    let engine_dir = format!("{}/docker-engine", bundle_dir.trim_end_matches('/'));
+    let trimmed = bundle_dir.trim().trim_end_matches('/');
+    let engine_dir = if trimmed == "docker-engine" || trimmed.ends_with("/docker-engine") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/docker-engine")
+    };
     let mut steps = Vec::new();
 
     let sudo_prefix = match sudo_password.filter(|value| !value.is_empty()) {

@@ -859,7 +859,9 @@ pub(crate) fn effective_offline_dir(app: &AppHandle) -> PathBuf {
 fn is_package_leaf(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name == DEFAULT_PACKAGE_DIR || name == LEGACY_PACKAGE_DIR)
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case(DEFAULT_PACKAGE_DIR) || name == LEGACY_PACKAGE_DIR
+        })
 }
 
 /// Docker 环境离线包与离线镜像包统一放在同一离线根目录下。

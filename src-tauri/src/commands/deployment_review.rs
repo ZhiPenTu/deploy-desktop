@@ -478,7 +478,7 @@ fn review_blocking(
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| root.clone());
-    let media = if media.join("images").is_dir() {
+    let media = if !super::image_manager::is_images_leaf(&media) && media.join("images").is_dir() {
         media.join("images")
     } else {
         media

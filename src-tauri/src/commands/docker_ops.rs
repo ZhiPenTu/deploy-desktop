@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tauri::Emitter;
 
 use crate::core::compose::SEARCH_CANDIDATES;
@@ -309,14 +309,16 @@ pub fn artifact_containers() -> Vec<String> {
         .collect()
 }
 
-#[tauri::command]
-pub async fn load_offline_images(
-    window: tauri::Window,
-    bundle_dir: String,
+fn resolve_offline_image_files(
+    bundle_dir: &str,
     files: Option<Vec<String>>,
-) -> Result<Vec<String>, String> {
-    let images_dir = Path::new(&bundle_dir).join("images");
-    if !images_dir.exists() {
+) -> Result<Vec<PathBuf>, String> {
+    let raw = bundle_dir.trim();
+    if raw.is_empty() {
+        return Err("请指定离线镜像目录".to_string());
+    }
+    let (_, images_dir) = super::image_manager::resolve_images_dir(raw);
+    if !images_dir.is_dir() {
         return Err(format!("镜像目录不存在: {}", images_dir.display()));
     }
 
@@ -364,6 +366,16 @@ pub async fn load_offline_images(
 
     tar_files.sort();
     tar_files.dedup();
+    Ok(tar_files)
+}
+
+#[tauri::command]
+pub async fn load_offline_images(
+    window: tauri::Window,
+    bundle_dir: String,
+    files: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    let tar_files = resolve_offline_image_files(&bundle_dir, files)?;
     let total = tar_files.len();
     let mut loaded = Vec::new();
 
@@ -1006,6 +1018,50 @@ mod tests {
 
         assert_eq!(resolve_compose_file(&root), Some(lowmem.clone()));
         assert_eq!(resolve_compose_file(&root.join("deploy")), Some(lowmem));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn offline_image_files_resolve_unified_images_dir_without_duplicating() {
+        let root = temp_root("offline-images-leaf");
+        let images = root.join("deploy-cabin").join("images");
+        fs::create_dir_all(&images).unwrap();
+        let tar = images.join("backend.tar");
+        fs::write(&tar, b"tar-bytes").unwrap();
+
+        // 直接传入统一的离线镜像目录 .../deploy-cabin/images 时不再拼第二层 images。
+        let direct = resolve_offline_image_files(
+            &images.to_string_lossy(),
+            Some(vec!["backend.tar".to_string()]),
+        )
+        .unwrap();
+        assert_eq!(direct, vec![tar.clone()]);
+
+        // 传入上级目录 .../deploy-cabin 时也能解析到其中的 images 子目录。
+        let from_parent = resolve_offline_image_files(
+            &root.join("deploy-cabin").to_string_lossy(),
+            Some(vec!["backend.tar".to_string()]),
+        )
+        .unwrap();
+        assert_eq!(from_parent, vec![tar]);
+
+        // 传入自定义平铺目录（不叫 images）时也能直接读取。
+        let custom = root.join("my-offline");
+        fs::create_dir_all(&custom).unwrap();
+        let custom_tar = custom.join("redis.tar.gz");
+        fs::write(&custom_tar, b"tgz-bytes").unwrap();
+        let from_custom = resolve_offline_image_files(&custom.to_string_lossy(), None).unwrap();
+        assert_eq!(from_custom, vec![custom_tar]);
+
+        // 缺失的 images 目录报错路径不包含 images/images。
+        let missing = root.join("absent").join("images");
+        let err = resolve_offline_image_files(&missing.to_string_lossy(), None).unwrap_err();
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+        assert!(
+            !err.contains(&missing.join("images").display().to_string()),
+            "{err}"
+        );
 
         fs::remove_dir_all(&root).ok();
     }

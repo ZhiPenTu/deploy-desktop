@@ -327,6 +327,13 @@ fn compose_package_directory_preserves_explicit_selection_and_bundled_images() {
     let missing = root.join("missing-media");
     assert_eq!(config_image_dir(&bundle, missing.to_str(), Some(&library)), missing);
 
+    let leaf_images = root.join("deploy-cabin").join("images");
+    write(&leaf_images.join("images/stale.tar"), "stale");
+    assert_eq!(
+        config_image_dir(&bundle, leaf_images.to_str(), Some(&library)),
+        leaf_images
+    );
+
     fs::remove_dir_all(&root).ok();
 }
 

@@ -77,7 +77,9 @@ test('scanLocalBundle 对空目录给出提示', async () => {
   assert.match(result.message, /未找到 \.tar\/\.tgz 文件/);
 });
 
-test('remoteImagesDir 规范化末尾斜杠', () => {
+test('remoteImagesDir 规范化末尾斜杠且不重复拼接 images', () => {
   assert.equal(remoteImagesDir('/opt/deploy/bundle/'), '/opt/deploy/bundle/images');
+  assert.equal(remoteImagesDir('/opt/deploy/bundle/images'), '/opt/deploy/bundle/images');
+  assert.equal(remoteImagesDir('/opt/deploy/bundle/images/'), '/opt/deploy/bundle/images');
   assert.throws(() => remoteImagesDir(''), /远程镜像包目录/);
 });

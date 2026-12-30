@@ -507,7 +507,7 @@ export function useDeploymentWizard(config, emit) {
       const directory = await open({
         directory: true,
         multiple: false,
-        title: isRemote.value ? '选择离线镜像包目录' : '选择含 images/ 的离线介质目录'
+        title: '选择离线镜像包目录'
       });
       if (typeof directory === 'string') imageMediaDir.value = directory;
     } catch (error) {

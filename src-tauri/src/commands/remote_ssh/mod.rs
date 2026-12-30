@@ -291,7 +291,7 @@ pub async fn load_remote_images(
     bundle_dir: String,
 ) -> Result<Vec<String>, String> {
     let key = resolve_existing_key(key_path, &host)?;
-    let images_dir = format!("{}/images", bundle_dir.trim_end_matches('/'));
+    let images_dir = super::image_manager::remote_images_dir(&bundle_dir);
     let list_script = format!(
         "set -e\nIMAGES={}\n[ -d \"$IMAGES\" ] || {{ echo \"镜像目录不存在: $IMAGES\" >&2; exit 3; }}\nfind \"$IMAGES\" -maxdepth 1 -type f \\( -name '*.tar' -o -name '*.tgz' -o -name '*.tar.gz' \\) | sort\n",
         shell_quote(&images_dir)

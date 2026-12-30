@@ -222,12 +222,13 @@ pub(super) fn config_image_dir(
     } else {
         offline_dir.unwrap_or(root).to_path_buf()
     };
-    let nested = dir.join("images");
-    if nested.is_dir() {
-        nested
-    } else {
-        dir
+    if !crate::commands::image_manager::is_images_leaf(&dir) {
+        let nested = dir.join("images");
+        if nested.is_dir() {
+            return nested;
+        }
     }
+    dir
 }
 
 pub(in crate::commands) fn resolve_bundle_file(root: &Path, file: &str) -> Result<PathBuf, String> {

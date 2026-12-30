@@ -49,7 +49,15 @@ pub(crate) fn install_offline_docker_engine_with_sudo_blocking(
     }
 
     let bundle = std::path::Path::new(&bundle_dir);
-    let mut engine_dir = bundle.join("docker-engine");
+    let mut engine_dir = if bundle
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("docker-engine"))
+    {
+        bundle.to_path_buf()
+    } else {
+        bundle.join("docker-engine")
+    };
     let mut extracted = None;
     let archive = if bundle.is_file() {
         Some(bundle.to_path_buf())

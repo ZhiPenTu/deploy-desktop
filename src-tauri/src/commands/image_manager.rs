@@ -221,16 +221,25 @@ pub(crate) fn remove_remote_image_files_blocking(
     Ok(format!("已删除目标机镜像包: {}", removed.join("、")))
 }
 
-fn resolve_images_dir(raw: &str) -> (PathBuf, PathBuf) {
-    let input = PathBuf::from(raw);
-    if input.file_name().map(|name| name == "images").unwrap_or(false) && input.is_dir() {
+pub(crate) fn is_images_leaf(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("images"))
+}
+
+pub(crate) fn resolve_images_dir(raw: &str) -> (PathBuf, PathBuf) {
+    let input = PathBuf::from(raw.trim());
+    if is_images_leaf(&input) {
         return (input.clone(), input);
     }
     let nested = input.join("images");
-    if nested.is_dir() {
+    if nested.is_dir() && (directory_has_images(&nested) || !directory_has_images(&input)) {
         return (input, nested);
     }
-    if input.is_dir() && directory_has_images(&input) {
+    if input.is_dir() && (directory_has_images(&input) || !input.join("bundle.json").is_file()) {
+        return (input.clone(), input);
+    }
+    if !input.exists() {
         return (input.clone(), input);
     }
     (input.clone(), nested)
@@ -413,8 +422,13 @@ fn image_ref_for(images_dir: &Path, file_name: &str) -> Option<String> {
         .map(|image| image.reference.clone())
 }
 
-fn remote_images_dir(bundle_dir: &str) -> String {
-    format!("{}/images", bundle_dir.trim().trim_end_matches('/'))
+pub(crate) fn remote_images_dir(bundle_dir: &str) -> String {
+    let trimmed = bundle_dir.trim().trim_end_matches('/');
+    if trimmed == "images" || trimmed.ends_with("/images") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/images")
+    }
 }
 
 fn safe_file_name(name: &str) -> Result<String, String> {
@@ -949,5 +963,70 @@ mod tests {
         assert_eq!(api.size, 1024);
         assert_eq!(api.sha256, "abcdef0123456789");
         assert!(!files.contains_key("broken.tar"));
+    }
+
+    #[test]
+    fn resolve_images_dir_never_duplicates_images_segment() {
+        let base = temp_images_dir("resolve-leaf");
+        let images = base.join("images");
+        // 目录尚不存在时，结尾已是 images 也不得再拼一层 images。
+        assert_eq!(
+            resolve_images_dir(&images.to_string_lossy()).1,
+            images
+        );
+
+        fs::create_dir_all(&images).unwrap();
+        fs::write(images.join("app.tar"), b"tar").unwrap();
+        assert_eq!(
+            resolve_images_dir(&images.to_string_lossy()).1,
+            images
+        );
+        // 传入上级目录时自动识别 images 子目录。
+        assert_eq!(
+            resolve_images_dir(&base.to_string_lossy()).1,
+            images
+        );
+
+        // 即便存在意外的 images/images 子目录，也保持在当前 images 目录。
+        fs::create_dir_all(images.join("images")).unwrap();
+        assert_eq!(
+            resolve_images_dir(&images.to_string_lossy()).1,
+            images
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_images_dir_supports_flat_offline_dir_and_bundle_dir() {
+        let base = temp_images_dir("resolve-flat");
+        let flat = base.join("my-offline");
+        fs::create_dir_all(&flat).unwrap();
+        // 空的自定义目录直接扫描自身，不虚构 my-offline/images。
+        assert_eq!(resolve_images_dir(&flat.to_string_lossy()).1, flat);
+
+        // 自定义目录下有镜像文件，且同时存在空的 images 子目录时，优先使用包含镜像的目录。
+        fs::write(flat.join("db.tar"), b"tar").unwrap();
+        fs::create_dir_all(flat.join("images")).unwrap();
+        assert_eq!(resolve_images_dir(&flat.to_string_lossy()).1, flat);
+
+        // 交付包根目录含 bundle.json 且没有 images/ 时仍指向 <bundle>/images。
+        let bundle = base.join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("bundle.json"), b"{}").unwrap();
+        assert_eq!(
+            resolve_images_dir(&bundle.to_string_lossy()).1,
+            bundle.join("images")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_images_dir_is_idempotent() {
+        assert_eq!(remote_images_dir("/opt/deploy/bundle"), "/opt/deploy/bundle/images");
+        assert_eq!(remote_images_dir("/opt/deploy/bundle/"), "/opt/deploy/bundle/images");
+        assert_eq!(remote_images_dir("/opt/deploy/bundle/images"), "/opt/deploy/bundle/images");
+        assert_eq!(remote_images_dir("/opt/deploy/bundle/images/"), "/opt/deploy/bundle/images");
     }
 }

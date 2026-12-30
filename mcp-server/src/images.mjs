@@ -16,7 +16,7 @@ export async function resolveImagesDir(input) {
     throw new DeployError(`目录不存在: ${raw}`, { code: 'DIR_NOT_FOUND', details: { error: error.message } });
   }
   if (!stat.isDirectory()) throw new DeployError(`路径不是目录: ${raw}`);
-  if (path.basename(raw) === 'images') return raw;
+  if (path.basename(raw).toLowerCase() === 'images') return raw;
   const nested = path.join(raw, 'images');
   const nestedStat = await fs.stat(nested).catch(() => null);
   if (nestedStat?.isDirectory()) return nested;
@@ -26,6 +26,7 @@ export async function resolveImagesDir(input) {
 export function remoteImagesDir(bundleDir) {
   const root = String(bundleDir || '').trim().replace(/\/+$/, '');
   if (!root) throw new DeployError('请填写远程镜像包目录');
+  if (root === 'images' || root.endsWith('/images')) return root;
   return `${root}/images`;
 }
 
